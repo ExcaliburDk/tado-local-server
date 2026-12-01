@@ -98,6 +98,8 @@ tar -xzf "$ARCHIVE_FILE" -C "$WORK_DIR/unpacked" --strip-components=1
 [ -f "$WORK_DIR/unpacked/Dockerfile" ] || fail "Downloaded archive does not contain Dockerfile"
 
 echo "Updating project files in $PROJECT_DIR..."
+# Remove current script inode first so POSIX sh keeps reading unlinked inode safely while copying
+rm -f "$PROJECT_DIR/qnap-update.sh" 2>/dev/null || sudo rm -f "$PROJECT_DIR/qnap-update.sh" 2>/dev/null || true
 if ! cp -a "$WORK_DIR/unpacked"/. "$PROJECT_DIR"/ 2>/dev/null; then
     if command -v sudo >/dev/null 2>&1; then
         echo "Standard user lacks write permissions on existing files. Elevating with sudo..."

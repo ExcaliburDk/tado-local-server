@@ -16,7 +16,7 @@ import logging
 import math
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("tado_local.skills")
 
@@ -804,6 +804,7 @@ class SkillsManager:
         current_temp: Any,
         target_temp: Any = None,
         now: Optional[float] = None,
+        track_valve_activity: bool = True,
     ) -> Optional[float]:
         """
         Track real-time heating sessions for a zone and learn its actual heating speed (°C/h).
@@ -830,7 +831,8 @@ class SkillsManager:
             return None
 
         if int(cur_heating) == 1:
-            self.record_valve_activity(zone_id, timestamp=ts)
+            if track_valve_activity:
+                self.record_valve_activity(zone_id, timestamp=ts)
             if zone_id not in self.thermal_sessions:
                 # Start tracking when zone is actively calling for heat below target
                 if valid_target is None or valid_target >= cur_temp_f + 0.3:
@@ -890,8 +892,10 @@ class SkillsManager:
         Analyze historical device_state_history data to learn zone heating rates.
         Returns the number of heating sessions learned.
         """
-        conn = self._get_connection()
         learned_sessions = 0
+        zone_histories: List[Tuple[int, Optional[int], List[Dict[str, Any]]]] = []
+
+        conn = self._get_connection()
         try:
             cur = conn.cursor()
             if zone_id is not None:
@@ -934,61 +938,65 @@ class SkillsManager:
                 query += " ORDER BY timestamp_bucket ASC"
 
                 cur.execute(query, params)
-                history_rows = cur.fetchall()
-                if not history_rows:
-                    continue
-
-                # Replay zone timeline
-                self.thermal_sessions.pop(zid, None)
-                zone_temp = None
-                zone_target = None
-                heating_by_dev: Dict[int, int] = {}
-                last_ts = None
-
-                for hrow in history_rows:
-                    bucket = str(hrow["timestamp_bucket"])
-                    if len(bucket) < 14:
-                        continue
-                    try:
-                        ts = datetime.datetime.strptime(bucket[:14], "%Y%m%d%H%M%S").timestamp()
-                    except ValueError:
-                        continue
-
-                    if last_ts is not None and (ts - last_ts) > 3600:
-                        # Large logging gap: close any open ramp cleanly
-                        if self._finalize_thermal_session(zid) is not None:
-                            learned_sessions += 1
-                    last_ts = ts
-
-                    dev_id = int(hrow["device_id"])
-                    if hrow["window"] == 1:
-                        self.thermal_sessions.pop(zid, None)
-                        continue
-
-                    if leader_id is None or dev_id == int(leader_id):
-                        if hrow["current_temperature"] is not None:
-                            zone_temp = float(hrow["current_temperature"])
-                        if hrow["target_temperature"] is not None:
-                            zone_target = float(hrow["target_temperature"])
-
-                    if hrow["current_heating_cooling_state"] is not None:
-                        heating_by_dev[dev_id] = int(hrow["current_heating_cooling_state"])
-
-                    zone_heating = 1 if any(v == 1 for v in heating_by_dev.values()) else 0
-                    if zone_temp is not None:
-                        res = self.record_thermal_sample(
-                            zid, zone_heating, zone_temp, zone_target, now=ts
-                        )
-                        if res is not None:
-                            learned_sessions += 1
-
-                # Flush any completed session at end of log
-                if self._finalize_thermal_session(zid) is not None:
-                    learned_sessions += 1
+                rows = [dict(r) for r in cur.fetchall()]
+                if rows:
+                    zone_histories.append((zid, int(leader_id) if leader_id is not None else None, rows))
         except sqlite3.OperationalError as e:
             logger.debug(f"[Skill:EarlyStart] Skipping history learning: {e}")
         finally:
             conn.close()
+
+        # Replay each zone cleanly after closing the read connection
+        for zid, leader_id, history_rows in zone_histories:
+            self.thermal_sessions.pop(zid, None)
+            zone_temp = None
+            zone_target = None
+            heating_by_dev: Dict[int, int] = {}
+            last_ts = None
+
+            for hrow in history_rows:
+                bucket = str(hrow["timestamp_bucket"])
+                if len(bucket) < 14:
+                    continue
+                try:
+                    ts = datetime.datetime.strptime(bucket[:14], "%Y%m%d%H%M%S").timestamp()
+                except ValueError:
+                    continue
+
+                if last_ts is not None and (ts - last_ts) > 3600:
+                    if self._finalize_thermal_session(zid) is not None:
+                        learned_sessions += 1
+                last_ts = ts
+
+                dev_id = int(hrow["device_id"])
+                if hrow["window"] == 1:
+                    self.thermal_sessions.pop(zid, None)
+                    continue
+
+                if leader_id is None or dev_id == leader_id:
+                    if hrow["current_temperature"] is not None:
+                        zone_temp = float(hrow["current_temperature"])
+                    if hrow["target_temperature"] is not None:
+                        zone_target = float(hrow["target_temperature"])
+
+                if hrow["current_heating_cooling_state"] is not None:
+                    heating_by_dev[dev_id] = int(hrow["current_heating_cooling_state"])
+
+                zone_heating = 1 if any(v == 1 for v in heating_by_dev.values()) else 0
+                if zone_temp is not None:
+                    res = self.record_thermal_sample(
+                        zid,
+                        zone_heating,
+                        zone_temp,
+                        zone_target,
+                        now=ts,
+                        track_valve_activity=False,
+                    )
+                    if res is not None:
+                        learned_sessions += 1
+
+            if self._finalize_thermal_session(zid) is not None:
+                learned_sessions += 1
 
         return learned_sessions
 

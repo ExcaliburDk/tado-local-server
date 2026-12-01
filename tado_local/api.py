@@ -81,12 +81,14 @@ class TadoLocalAPI:
         await self.refresh_accessories()
         await self.initialize_device_states()
         if hasattr(self, 'skills_manager') and self.skills_manager and hasattr(self.skills_manager, 'learn_from_history'):
-            try:
-                learned = self.skills_manager.learn_from_history()
-                if learned > 0:
-                    logger.info(f"Bootstrapped adaptive thermal profiles from {learned} historical heating sessions")
-            except Exception as e:
-                logger.debug(f"Could not bootstrap thermal history: {e}")
+            async def _bg_learn():
+                try:
+                    learned = await asyncio.to_thread(self.skills_manager.learn_from_history)
+                    if learned > 0:
+                        logger.info(f"Bootstrapped adaptive thermal profiles from {learned} historical heating sessions")
+                except Exception as e:
+                    logger.debug(f"Could not bootstrap thermal history: {e}")
+            asyncio.create_task(_bg_learn())
         self.is_initializing = False
         await self.setup_event_listeners()
         await self.scheduler.start()
