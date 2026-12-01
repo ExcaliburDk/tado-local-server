@@ -210,6 +210,15 @@ CREATE TABLE IF NOT EXISTS zone_thermal_profiles (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS zone_valve_exercise (
+    zone_id INTEGER PRIMARY KEY,
+    last_active_heating_at TIMESTAMP,
+    last_exercised_at TIMESTAMP,
+    exercise_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
 """
 
 
@@ -225,7 +234,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 6
+    SUPPORTED_SCHEMA_VERSION = 7
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -353,6 +362,21 @@ def ensure_schema_and_migrate(db_path: str):
             _apply_script_tolerant(conn, SKILLS_SCHEMA)
             conn.execute("PRAGMA user_version = 6")
             current_version = 6
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 7: valve exercise / summer flush tracking
+    if current_version < 7:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _apply_script_tolerant(conn, SKILLS_SCHEMA)
+            conn.execute("PRAGMA user_version = 7")
+            current_version = 7
             conn.commit()
         except Exception:
             try:

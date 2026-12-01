@@ -14,6 +14,7 @@ from tado_local.skills import (
     SKILL_EARLY_START,
     SKILL_AIR_COMFORT,
     SKILL_CARE_PROTECT,
+    SKILL_VALVE_EXERCISE,
 )
 
 
@@ -259,3 +260,55 @@ class TestSkillsManager:
         reset_prof = mgr.reset_zone_thermal_profile(1)
         assert reset_prof["sample_count"] == 0
         assert reset_prof["heating_rate_c_per_hour"] == 1.5
+
+    @pytest.mark.asyncio
+    async def test_valve_exercise_inactivity_and_flush(self, skills_db, mock_api):
+        import datetime
+        mgr = SkillsManager(skills_db, api=mock_api)
+        skills = mgr.get_skills()
+        assert SKILL_VALVE_EXERCISE in skills
+
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, zone_type, leader_device_id) VALUES (1, 'Living Room', 'HEATING', 10)")
+        conn.execute("INSERT INTO zones (zone_id, name, zone_type, leader_device_id) VALUES (2, 'Bedroom', 'HEATING', 20)")
+        conn.commit()
+        conn.close()
+
+        # Simulate zone 1 heated 20 days ago, zone 2 heated yesterday
+        now_dt = datetime.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+        old_ts = (now_dt - datetime.timedelta(days=20)).timestamp()
+        recent_ts = (now_dt - datetime.timedelta(days=1)).timestamp()
+        mgr.record_valve_activity(1, timestamp=old_ts)
+        mgr.record_valve_activity(2, timestamp=recent_ts)
+
+        st1 = mgr.get_zone_valve_status(1, now=now_dt)
+        st2 = mgr.get_zone_valve_status(2, now=now_dt)
+        assert st1["days_inactive"] == 20
+        assert st1["needs_exercise"] is True
+        assert st2["days_inactive"] == 1
+        assert st2["needs_exercise"] is False
+
+        # Wrong hour does not trigger scheduled flush
+        wrong_hour_dt = now_dt.replace(hour=10)
+        assert await mgr.check_and_run_valve_exercise(now=wrong_hour_dt) == []
+
+        # Set state saved values (OFF mode, 18°C) and exercise zone 1 manually
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "target_temperature": 18.0,
+            "target_heating_cooling_state": 0,
+        })
+        mock_api.scheduler = None
+
+        res = await mgr.exercise_zone(1, duration_minutes=5, exercise_temp=28.0, trigger="manual", wait=False)
+        assert res["status"] == "started"
+        assert 1 in mgr.valve_exercise_active
+        mock_api.set_zone_temperature.assert_called_with(1, 28.0, heating_enabled=True)
+
+        # Complete/restore valve exercise
+        await mgr.restore_valve_exercise(1, completed=True)
+        assert 1 not in mgr.valve_exercise_active
+        mock_api.set_zone_temperature.assert_called_with(1, 18.0, heating_enabled=False)
+
+        after = mgr.get_zone_valve_status(1, now=now_dt)
+        assert after["exercise_count"] == 1
+        assert after["needs_exercise"] is False

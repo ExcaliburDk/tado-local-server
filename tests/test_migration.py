@@ -32,7 +32,7 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     conn = sqlite3.connect(db_file)
     cur = conn.execute("PRAGMA user_version")
     ver = cur.fetchone()[0]
-    assert ver == 6
+    assert ver == 7
 
     # Check uuid column exists and populated
     cur = conn.execute("PRAGMA table_info(zones)")
@@ -53,5 +53,6 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     assert 'skills_config' in tables
     assert 'zone_skills_config' in tables
     assert 'zone_thermal_profiles' in tables
+    assert 'zone_valve_exercise' in tables
 
     conn.close()

@@ -1732,6 +1732,20 @@
             border-color: rgba(245, 158, 11, 0.35);
         }
 
+        .pill-badge-flush {
+            background: rgba(14, 165, 233, 0.16);
+            color: #0284c7;
+            border-color: rgba(14, 165, 233, 0.4);
+            font-weight: 700;
+            cursor: pointer;
+            animation: pulse-alert 2s infinite;
+        }
+        [data-theme="dark"] .pill-badge-flush {
+            background: rgba(56, 189, 248, 0.22);
+            color: #38bdf8;
+            border-color: rgba(56, 189, 248, 0.45);
+        }
+
         /* Skills Modal Styling */
         .skills-modal-content {
             max-width: 680px;
@@ -2299,6 +2313,30 @@
                                 <button class="btn btn-secondary btn-sm" onclick="learnZoneThermalHistory(currentZone.zone_id)" title="Analyze historical logs for this room">📊 Learn History</button>
                                 <button class="btn btn-secondary btn-sm" onclick="resetZoneThermalProfile(currentZone.zone_id)" title="Reset learned speed back to defaults">↺ Reset</button>
                             </div>
+                        </div>
+                    </div>
+
+                    <div class="skills-zone-card" style="margin-top:12px;">
+                        <div class="skills-zone-header">
+                            <div>
+                                <h3 style="margin:0; font-size:15px;">🚿 Valve Exercise (Summer Flush)</h3>
+                                <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">Briefly opens inactive valves so pins do not stick during summer months.</div>
+                            </div>
+                            <span id="zone-valve-status-pill" class="pill-badge">Idle</span>
+                        </div>
+                        <div style="margin-top:12px; display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+                            <div style="background:var(--bg-primary); padding:10px; border-radius:8px; text-align:center;">
+                                <div style="font-size:11px; color:var(--text-secondary);">Inactivity</div>
+                                <div id="zone-valve-inactive-days" style="font-size:18px; font-weight:700; color:var(--text-primary); margin-top:2px;">-- days</div>
+                            </div>
+                            <div style="background:var(--bg-primary); padding:10px; border-radius:8px; text-align:center;">
+                                <div style="font-size:11px; color:var(--text-secondary);">Completed Flushes</div>
+                                <div id="zone-valve-exercise-count" style="font-size:18px; font-weight:700; color:var(--text-primary); margin-top:2px;">0</div>
+                            </div>
+                        </div>
+                        <div style="margin-top:12px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span id="zone-valve-last-info" style="font-size:12px; color:var(--text-secondary);">Waiting for activity data...</span>
+                            <button id="zone-valve-action-btn" class="btn btn-secondary btn-sm" onclick="runValveExerciseNow(currentZone.zone_id)">🚿 Flush Valve Now</button>
                         </div>
                     </div>
                 </div>
@@ -2931,6 +2969,10 @@
                     ? `<span class="pill-badge pill-badge-away" title="Away Mode active (${currentAwayStatus.away_temp}°C)">🚶 Away</span>`
                     : '';
 
+                const valveFlushBadge = zone.valve_exercise_active
+                    ? `<span class="pill-badge pill-badge-flush" onclick="event.stopPropagation(); cancelValveExercise(${zone.zone_id})" title="Summer Valve Flush active - click to stop & restore">🚿 Flush ✕</span>`
+                    : '';
+
                 return `
                     <div class="${cardClass}" data-zone-id="${zone.zone_id}" onclick="openZoneModal(${zone.zone_id})">
                         <div class="zone-card-header">
@@ -2946,6 +2988,7 @@
                             ${statusBadge}
                             ${scheduleBadge}
                             ${windowAlertBadge}
+                            ${valveFlushBadge}
                             ${awayBadge}
                             ${humidityBadge}
                             ${windowBadge}
@@ -3815,12 +3858,13 @@
             const listEl = document.getElementById('skills-list');
             listEl.innerHTML = '<div class="loading">Loading skills and diagnostics...</div>';
             try {
-                const [skillsRes, diagRes, winRes, comfortRes, earlyRes] = await Promise.all([
+                const [skillsRes, diagRes, winRes, comfortRes, earlyRes, valveRes] = await Promise.all([
                     fetch('/api/skills').then(r => r.json()),
                     fetch('/api/skills/diagnostics').then(r => r.json()).catch(() => ({ anomalies: [], low_batteries: [] })),
                     fetch('/api/skills/open_window').then(r => r.json()).catch(() => ({ active_windows: {} })),
                     fetch('/api/skills/air_comfort').then(r => r.json()).catch(() => ({ air_comfort: {} })),
-                    fetch('/api/skills/early_start').then(r => r.json()).catch(() => ({ profiles: {} }))
+                    fetch('/api/skills/early_start').then(r => r.json()).catch(() => ({ profiles: {} })),
+                    fetch('/api/skills/valve_exercise').then(r => r.json()).catch(() => ({ zones: {}, any_active: false }))
                 ]);
 
                 allSkillsData = skillsRes.skills || {};
@@ -3829,16 +3873,17 @@
                     diagRes,
                     winRes.active_windows || {},
                     comfortRes.air_comfort || {},
-                    earlyRes.profiles || {}
+                    earlyRes.profiles || {},
+                    valveRes
                 );
             } catch (e) {
                 listEl.innerHTML = `<div class="history-error">Error loading skills: ${e.message}</div>`;
             }
         }
 
-        function renderSkillsList(skills, diag, activeWindows, airComfort, thermalProfiles = {}) {
+        function renderSkillsList(skills, diag, activeWindows, airComfort, thermalProfiles = {}, valveData = {}) {
             const listEl = document.getElementById('skills-list');
-            const keys = ['open_window', 'away_mode', 'early_start', 'air_comfort', 'care_protect'];
+            const keys = ['open_window', 'away_mode', 'early_start', 'valve_exercise', 'air_comfort', 'care_protect'];
             
             listEl.innerHTML = keys.map(k => {
                 const s = skills[k];
@@ -3950,6 +3995,80 @@
                                     <button class="btn btn-secondary btn-sm" onclick="learnZoneThermalHistory(null)">📊 Learn from History</button>
                                 </div>
                                 ${profRows || '<div style="font-size:12px; color:var(--text-secondary);">No zones available yet.</div>'}
+                            </div>
+                        </div>
+                    `;
+                } else if (k === 'valve_exercise') {
+                    const vZones = valveData.zones || {};
+                    const anyActive = !!valveData.any_active;
+                    const vRows = Object.values(vZones).map(v => {
+                        const inactiveTxt = v.days_inactive !== null && v.days_inactive !== undefined
+                            ? `${v.days_inactive}d inactive`
+                            : 'No history yet';
+                        const statusTxt = v.is_exercising
+                            ? `🚿 Flushing (${Math.ceil((v.remaining_seconds || 0) / 60)}m left)`
+                            : `${inactiveTxt} • ${v.exercise_count || 0} flushes`;
+                        return `
+                            <div class="diag-item" style="justify-content:space-between;">
+                                <div><strong>${v.zone_name || ('Zone ' + v.zone_id)}:</strong></div>
+                                <span style="font-size:12px; color:${v.is_exercising ? '#0284c7' : 'var(--text-secondary)'};">${statusTxt}</span>
+                            </div>
+                        `;
+                    }).join('');
+
+                    extraHtml = `
+                        <div class="skill-config-body">
+                            <div class="skill-config-row">
+                                <span>Trigger After Inactivity:</span>
+                                <select class="skill-config-select" onchange="updateSkillConfigParam('${k}', 'inactivity_days', parseInt(this.value, 10))">
+                                    <option value="7" ${cfg.inactivity_days === 7 ? 'selected' : ''}>7 days</option>
+                                    <option value="14" ${(cfg.inactivity_days === 14 || !cfg.inactivity_days) ? 'selected' : ''}>14 days (Recommended)</option>
+                                    <option value="21" ${cfg.inactivity_days === 21 ? 'selected' : ''}>21 days</option>
+                                    <option value="30" ${cfg.inactivity_days === 30 ? 'selected' : ''}>30 days</option>
+                                </select>
+                            </div>
+                            <div class="skill-config-row">
+                                <span>Flush Duration per Room:</span>
+                                <select class="skill-config-select" onchange="updateSkillConfigParam('${k}', 'duration_minutes', parseInt(this.value, 10))">
+                                    <option value="3" ${cfg.duration_minutes === 3 ? 'selected' : ''}>3 minutes</option>
+                                    <option value="5" ${(cfg.duration_minutes === 5 || !cfg.duration_minutes) ? 'selected' : ''}>5 minutes (Recommended)</option>
+                                    <option value="10" ${cfg.duration_minutes === 10 ? 'selected' : ''}>10 minutes</option>
+                                    <option value="15" ${cfg.duration_minutes === 15 ? 'selected' : ''}>15 minutes</option>
+                                </select>
+                            </div>
+                            <div class="skill-config-row">
+                                <span>Exercise Target Temp:</span>
+                                <select class="skill-config-select" onchange="updateSkillConfigParam('${k}', 'exercise_temp', parseFloat(this.value))">
+                                    <option value="25" ${cfg.exercise_temp === 25 ? 'selected' : ''}>25 °C</option>
+                                    <option value="28" ${(cfg.exercise_temp === 28 || !cfg.exercise_temp) ? 'selected' : ''}>28 °C (Full Open)</option>
+                                    <option value="30" ${cfg.exercise_temp === 30 ? 'selected' : ''}>30 °C</option>
+                                </select>
+                            </div>
+                            <div class="skill-config-row">
+                                <span>Preferred Time of Day:</span>
+                                <select class="skill-config-select" onchange="updateSkillConfigParam('${k}', 'preferred_hour', parseInt(this.value, 10))">
+                                    <option value="9" ${cfg.preferred_hour === 9 ? 'selected' : ''}>09:00</option>
+                                    <option value="12" ${(cfg.preferred_hour === 12 || cfg.preferred_hour === undefined) ? 'selected' : ''}>12:00 (Midday)</option>
+                                    <option value="15" ${cfg.preferred_hour === 15 ? 'selected' : ''}>15:00</option>
+                                    <option value="18" ${cfg.preferred_hour === 18 ? 'selected' : ''}>18:00</option>
+                                </select>
+                            </div>
+                            <div class="skill-config-row">
+                                <span>Stagger Rooms (One at a Time):</span>
+                                <label class="switch-toggle-label">
+                                    <input type="checkbox" ${cfg.stagger_zones !== false ? 'checked' : ''} onchange="updateSkillConfigParam('${k}', 'stagger_zones', this.checked)">
+                                    <span class="switch-slider"></span>
+                                </label>
+                            </div>
+                            <div style="margin-top:8px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                    <span style="font-size:12px; font-weight:600; color:var(--text-secondary);">Valve Activity Status:</span>
+                                    ${anyActive
+                                        ? `<button class="btn btn-primary btn-sm" onclick="cancelValveExercise(null)">⏹ Stop Exercise</button>`
+                                        : `<button class="btn btn-secondary btn-sm" onclick="runValveExerciseNow(null)">🚿 Exercise All Valves Now</button>`
+                                    }
+                                </div>
+                                ${vRows || '<div style="font-size:12px; color:var(--text-secondary);">No heating valves detected.</div>'}
                             </div>
                         </div>
                     `;
@@ -4136,6 +4255,93 @@
                     thermalPill.style.color = '#f59e0b';
                     thermalPill.textContent = 'Collecting Data';
                 }
+            }
+
+            // Valve exercise section
+            const ve = zone.valve_exercise || {
+                days_inactive: null,
+                exercise_count: 0,
+                is_exercising: false,
+                last_exercised_at: null,
+                last_active_heating_at: null
+            };
+            const vPill = document.getElementById('zone-valve-status-pill');
+            const vInactiveEl = document.getElementById('zone-valve-inactive-days');
+            const vCountEl = document.getElementById('zone-valve-exercise-count');
+            const vInfoEl = document.getElementById('zone-valve-last-info');
+            const vBtn = document.getElementById('zone-valve-action-btn');
+
+            if (vInactiveEl) {
+                vInactiveEl.textContent = ve.days_inactive !== null && ve.days_inactive !== undefined
+                    ? `${ve.days_inactive} day${ve.days_inactive === 1 ? '' : 's'}`
+                    : '-- days';
+            }
+            if (vCountEl) vCountEl.textContent = String(ve.exercise_count || 0);
+            if (vPill) {
+                if (ve.is_exercising) {
+                    vPill.className = 'pill-badge pill-badge-flush';
+                    vPill.textContent = '🚿 Flushing';
+                } else if (ve.needs_exercise) {
+                    vPill.className = 'pill-badge';
+                    vPill.style.color = '#f59e0b';
+                    vPill.textContent = 'Exercise Due';
+                } else {
+                    vPill.className = 'pill-badge';
+                    vPill.style.color = '#10b981';
+                    vPill.textContent = 'Healthy';
+                }
+            }
+            if (vInfoEl) {
+                if (ve.last_exercised_at) {
+                    vInfoEl.textContent = `Last flush: ${ve.last_exercised_at}`;
+                } else if (ve.last_active_heating_at) {
+                    vInfoEl.textContent = `Last active heat: ${ve.last_active_heating_at}`;
+                } else {
+                    vInfoEl.textContent = 'No recent heating activity recorded yet';
+                }
+            }
+            if (vBtn) {
+                if (ve.is_exercising) {
+                    vBtn.textContent = '⏹ Stop Flush';
+                    vBtn.className = 'btn btn-primary btn-sm';
+                    vBtn.onclick = () => cancelValveExercise(zone.zone_id);
+                } else {
+                    vBtn.textContent = '🚿 Flush Valve Now';
+                    vBtn.className = 'btn btn-secondary btn-sm';
+                    vBtn.onclick = () => runValveExerciseNow(zone.zone_id);
+                }
+            }
+        }
+
+        async function runValveExerciseNow(zoneId) {
+            try {
+                const query = zoneId !== null ? `?zone_id=${zoneId}` : '';
+                const res = await fetch(`/api/skills/valve_exercise/run${query}`, { method: 'POST' });
+                if (res.ok) {
+                    showSuccess(zoneId !== null ? 'Valve exercise started for room' : 'Valve exercise started for all heating rooms');
+                    setTimeout(() => {
+                        loadZones();
+                        if (document.getElementById('skills-modal').style.display === 'flex') loadSkillsData();
+                    }, 300);
+                }
+            } catch (e) {
+                showError('Failed starting valve exercise: ' + e.message);
+            }
+        }
+
+        async function cancelValveExercise(zoneId) {
+            try {
+                const query = zoneId !== null ? `?zone_id=${zoneId}` : '';
+                const res = await fetch(`/api/skills/valve_exercise/cancel${query}`, { method: 'POST' });
+                if (res.ok) {
+                    showSuccess('Valve exercise stopped & previous state restored');
+                    setTimeout(() => {
+                        loadZones();
+                        if (document.getElementById('skills-modal').style.display === 'flex') loadSkillsData();
+                    }, 300);
+                }
+            } catch (e) {
+                showError('Failed stopping valve exercise: ' + e.message);
             }
         }
 

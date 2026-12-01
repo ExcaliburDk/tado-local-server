@@ -397,6 +397,10 @@ class LocalScheduler:
                 if zone_id in skills.window_saved_states:
                     return None
 
+            if hasattr(skills, "valve_exercise_active") and isinstance(skills.valve_exercise_active, dict):
+                if zone_id in skills.valve_exercise_active:
+                    return None
+
             # Check Early Start if next block is approaching
             if hasattr(skills, "check_early_start"):
                 try:
@@ -469,6 +473,13 @@ class LocalScheduler:
                 await self.evaluate_zone(zid, force=force)
             except Exception as e:
                 logger.error(f"[LocalScheduler] Error evaluating zone {zid}: {e}")
+
+        skills = getattr(self.api, "skills_manager", None)
+        if skills and hasattr(skills, "check_and_run_valve_exercise"):
+            try:
+                await skills.check_and_run_valve_exercise()
+            except Exception as e:
+                logger.debug(f"[LocalScheduler] Valve exercise check error: {e}")
 
     async def _run_loop(self):
         """Periodic evaluation loop."""

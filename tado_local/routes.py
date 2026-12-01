@@ -548,6 +548,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         away_status = None
         open_windows = {}
         thermal_profiles = {}
+        valve_statuses = {}
         if skills:
             if hasattr(skills, 'get_away_status'):
                 try:
@@ -568,6 +569,13 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     res = skills.get_all_thermal_profiles()
                     if isinstance(res, dict):
                         thermal_profiles = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_valve_exercise_status'):
+                try:
+                    res = skills.get_all_valve_exercise_status()
+                    if isinstance(res, dict):
+                        valve_statuses = res
                 except Exception:
                     pass
 
@@ -689,6 +697,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'open_window_active': bool(open_windows.get(zone_id)) if isinstance(open_windows, dict) else False,
                 'open_window_remaining': open_windows.get(zone_id, {}).get('remaining_seconds') if isinstance(open_windows, dict) and isinstance(open_windows.get(zone_id), dict) else None,
                 'thermal_profile': thermal_profiles.get(zone_id) if isinstance(thermal_profiles, dict) else None,
+                'valve_exercise': valve_statuses.get(zone_id) if isinstance(valve_statuses, dict) else None,
+                'valve_exercise_active': bool(valve_statuses.get(zone_id, {}).get('is_exercising', False)) if isinstance(valve_statuses, dict) and isinstance(valve_statuses.get(zone_id), dict) else False,
                 'state': state_summary
             })
 
@@ -1805,6 +1815,57 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             return {"profile": profile}
         except Exception as e:
             logger.error(f"Error resetting early start profile for zone {zone_id}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/skills/valve_exercise", tags=["Skills"])
+    async def get_valve_exercise_status(api_key: Optional[str] = Depends(get_api_key)):
+        """Get Valve Exercise (summer flush) status and inactivity counters across all zones."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            zones_status = skills.get_all_valve_exercise_status()
+            any_active = any(v.get("is_exercising") for v in zones_status.values())
+            return {
+                "skill": skills.get_skill("valve_exercise"),
+                "zones": zones_status,
+                "any_active": any_active,
+            }
+        except Exception as e:
+            logger.error(f"Error getting valve exercise status: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/skills/valve_exercise/run", tags=["Skills"])
+    async def run_valve_exercise(
+        zone_id: Optional[int] = None,
+        api_key: Optional[str] = Depends(get_api_key)
+    ):
+        """Manually trigger a valve exercise flush for one zone or all heating zones."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            return await skills.run_valve_exercise(zone_id=zone_id, trigger="manual")
+        except Exception as e:
+            logger.error(f"Error running valve exercise: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/skills/valve_exercise/cancel", tags=["Skills"])
+    async def cancel_valve_exercise(
+        zone_id: Optional[int] = None,
+        api_key: Optional[str] = Depends(get_api_key)
+    ):
+        """Cancel active/queued valve exercises and restore previous zone states."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            return await skills.cancel_valve_exercise(zone_id=zone_id)
+        except Exception as e:
+            logger.error(f"Error cancelling valve exercise: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.get("/devices", tags=["Devices"])

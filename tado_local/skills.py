@@ -26,6 +26,7 @@ SKILL_AWAY_MODE = "away_mode"
 SKILL_EARLY_START = "early_start"
 SKILL_AIR_COMFORT = "air_comfort"
 SKILL_CARE_PROTECT = "care_protect"
+SKILL_VALVE_EXERCISE = "valve_exercise"
 
 ALL_SKILLS = [
     SKILL_OPEN_WINDOW,
@@ -33,6 +34,7 @@ ALL_SKILLS = [
     SKILL_EARLY_START,
     SKILL_AIR_COMFORT,
     SKILL_CARE_PROTECT,
+    SKILL_VALVE_EXERCISE,
 ]
 
 DEFAULT_SKILLS_META = {
@@ -95,6 +97,19 @@ DEFAULT_SKILLS_META = {
             "low_battery_threshold": 15,
         },
     },
+    SKILL_VALVE_EXERCISE: {
+        "name": "Valve Exercise (Summer Flush)",
+        "description": "Periodically opens inactive radiator valves to prevent sticking or calcification during summer months.",
+        "icon": "🚿",
+        "default_enabled": True,
+        "default_config": {
+            "inactivity_days": 14,
+            "duration_minutes": 5,
+            "exercise_temp": 28.0,
+            "preferred_hour": 12,
+            "stagger_zones": True,
+        },
+    },
 }
 
 
@@ -110,6 +125,8 @@ class SkillsManager:
         self.away_saved_states: Dict[int, Dict[str, Any]] = {}  # zone_id -> saved state
         self.heating_start_times: Dict[int, Dict[str, Any]] = {}  # zone_id -> {'time': ts, 'start_temp': temp}
         self.thermal_sessions: Dict[int, Dict[str, Any]] = {}  # zone_id -> active heating ramp session
+        self.valve_exercise_active: Dict[int, Dict[str, Any]] = {}  # zone_id -> active valve flush metadata
+        self.valve_exercise_batch_task: Optional[asyncio.Task] = None
 
         self._ensure_default_skills()
 
@@ -807,12 +824,13 @@ class SkillsManager:
         cur_temp_f = float(current_temp)
         ts = float(now) if now is not None else time.time()
 
-        # Never pollute thermal learning while a window is detected open
-        if zone_id in self.window_saved_states:
+        # Never pollute thermal learning while a window is detected open or valve exercise is running
+        if zone_id in self.window_saved_states or zone_id in self.valve_exercise_active:
             self.thermal_sessions.pop(zone_id, None)
             return None
 
         if int(cur_heating) == 1:
+            self.record_valve_activity(zone_id, timestamp=ts)
             if zone_id not in self.thermal_sessions:
                 # Start tracking when zone is actively calling for heat below target
                 if valid_target is None or valid_target >= cur_temp_f + 0.3:
@@ -1230,3 +1248,404 @@ class SkillsManager:
             "low_batteries": low_batteries,
             "total_issues": len(anomalies),
         }
+
+    # -------------------------------------------------------------------------
+    # Skill 6: Valve Exercise (Summer Flush)
+    # -------------------------------------------------------------------------
+
+    def record_valve_activity(self, zone_id: int, timestamp: Optional[float] = None):
+        """Record latest normal heating movement for a zone so summer inactivity resets."""
+        if not isinstance(zone_id, int) or zone_id <= 0 or zone_id in self.valve_exercise_active:
+            return
+        dt_str = datetime.datetime.fromtimestamp(
+            timestamp if timestamp is not None else time.time()
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_valve_exercise (zone_id, last_active_heating_at, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    last_active_heating_at = excluded.last_active_heating_at,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, dt_str),
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+    def _get_last_heating_from_history(self, zone_id: int) -> Optional[str]:
+        """Look up most recent heating activity in device_state_history as ISO timestamp string."""
+        conn = self._get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT device_id FROM devices WHERE zone_id = ?", (zone_id,))
+            dev_ids = [int(r["device_id"]) for r in cur.fetchall()]
+            if not dev_ids:
+                return None
+            placeholders = ",".join("?" for _ in dev_ids)
+            cur.execute(
+                f"""
+                SELECT MAX(timestamp_bucket) as max_b
+                FROM device_state_history
+                WHERE device_id IN ({placeholders})
+                  AND (current_heating_cooling_state = 1 OR valve_position > 10)
+                """,
+                dev_ids,
+            )
+            row = cur.fetchone()
+            if row and row["max_b"]:
+                b = str(row["max_b"])
+                if len(b) >= 14:
+                    dt = datetime.datetime.strptime(b[:14], "%Y%m%d%H%M%S")
+                    return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return None
+
+    @staticmethod
+    def _parse_iso_dt(dt_str: Optional[str]) -> Optional[datetime.datetime]:
+        if not dt_str:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(str(dt_str)[:19], fmt)
+            except ValueError:
+                continue
+        return None
+
+    def get_zone_valve_status(
+        self, zone_id: int, now: Optional[datetime.datetime] = None
+    ) -> Dict[str, Any]:
+        """Return valve exercise status, inactivity days, and active flush info for a zone."""
+        now_dt = now or datetime.datetime.now()
+        skill = self.get_skill(SKILL_VALVE_EXERCISE)
+        cfg = skill["config"] if skill else {}
+        inactivity_days = int(cfg.get("inactivity_days", 14))
+
+        last_heating_str = None
+        last_exercised_str = None
+        exercise_count = 0
+
+        conn = self._get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT last_active_heating_at, last_exercised_at, exercise_count
+                FROM zone_valve_exercise
+                WHERE zone_id = ?
+                """,
+                (zone_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                last_heating_str = row["last_active_heating_at"]
+                last_exercised_str = row["last_exercised_at"]
+                exercise_count = int(row["exercise_count"] or 0)
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        if last_heating_str is None:
+            hist_str = self._get_last_heating_from_history(zone_id)
+            if hist_str:
+                last_heating_str = hist_str
+
+        dt_heat = self._parse_iso_dt(last_heating_str)
+        dt_ex = self._parse_iso_dt(last_exercised_str)
+        latest_move = max([d for d in (dt_heat, dt_ex) if d is not None], default=None)
+
+        days_inactive = None
+        needs_exercise = False
+        if latest_move is not None:
+            days_inactive = max(0, int((now_dt - latest_move).total_seconds() // 86400))
+            needs_exercise = days_inactive >= inactivity_days
+
+        active_info = self.valve_exercise_active.get(zone_id)
+        remaining_seconds = None
+        if active_info:
+            elapsed = time.time() - active_info["started_at"]
+            total_sec = active_info["duration_minutes"] * 60
+            remaining_seconds = max(0, int(total_sec - elapsed))
+
+        return {
+            "zone_id": zone_id,
+            "last_active_heating_at": last_heating_str,
+            "last_exercised_at": last_exercised_str,
+            "exercise_count": exercise_count,
+            "days_inactive": days_inactive,
+            "inactivity_threshold_days": inactivity_days,
+            "needs_exercise": needs_exercise,
+            "is_exercising": active_info is not None,
+            "remaining_seconds": remaining_seconds,
+        }
+
+    def get_all_valve_exercise_status(self, now: Optional[datetime.datetime] = None) -> Dict[int, Dict[str, Any]]:
+        """Get valve exercise status for all heating zones."""
+        statuses: Dict[int, Dict[str, Any]] = {}
+        zone_map: Dict[int, Dict[str, Any]] = {}
+
+        if self.api and getattr(self.api, "state_manager", None) and getattr(self.api.state_manager, "zone_cache", None):
+            for zid, zinfo in self.api.state_manager.zone_cache.items():
+                zone_map[zid] = zinfo
+
+        if not zone_map:
+            conn = self._get_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT zone_id, name, zone_type FROM zones")
+                for r in cur.fetchall():
+                    zone_map[int(r["zone_id"])] = dict(r)
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+
+        for zid, zinfo in sorted(zone_map.items()):
+            ztype = (zinfo.get("zone_type") or "HEATING").upper()
+            if ztype not in ("HEATING", ""):
+                continue
+            st = self.get_zone_valve_status(zid, now=now)
+            st["zone_name"] = zinfo.get("name", f"Zone {zid}")
+            statuses[zid] = st
+
+        return statuses
+
+    async def exercise_zone(
+        self,
+        zone_id: int,
+        duration_minutes: Optional[int] = None,
+        exercise_temp: Optional[float] = None,
+        trigger: str = "manual",
+        wait: bool = False,
+    ) -> Dict[str, Any]:
+        """Open a zone's radiator valve briefly to prevent calcification, then restore."""
+        if not self.api or not self.api.state_manager:
+            raise ValueError("API or state manager not initialized")
+
+        if zone_id in self.window_saved_states:
+            return {"zone_id": zone_id, "status": "skipped", "reason": "open_window"}
+
+        if zone_id in self.valve_exercise_active:
+            return {"zone_id": zone_id, "status": "already_active"}
+
+        skill = self.get_skill(SKILL_VALVE_EXERCISE)
+        cfg = skill["config"] if skill else {}
+        dur_min = max(1, min(30, int(duration_minutes if duration_minutes is not None else cfg.get("duration_minutes", 5))))
+        target_t = float(exercise_temp if exercise_temp is not None else cfg.get("exercise_temp", 28.0))
+
+        zone_info = self.api.state_manager.zone_cache.get(zone_id, {})
+        leader_id = zone_info.get("leader_device_id")
+        cur_state = self.api.state_manager.get_current_state(leader_id) if leader_id else {}
+        saved_temp = cur_state.get("target_temperature", 20.0) if isinstance(cur_state, dict) else 20.0
+        saved_mode = cur_state.get("target_heating_cooling_state", 0) if isinstance(cur_state, dict) else 0
+
+        self.valve_exercise_active[zone_id] = {
+            "started_at": time.time(),
+            "duration_minutes": dur_min,
+            "saved_temp": saved_temp,
+            "saved_mode": saved_mode,
+            "trigger": trigger,
+            "task": None,
+        }
+
+        logger.info(
+            f"[Skill:ValveExercise] Starting {trigger} flush on zone {zone_id} "
+            f"({target_t}°C for {dur_min}m; saved={saved_temp}°C/mode={saved_mode})"
+        )
+
+        success = await self.api.set_zone_temperature(zone_id, target_t, heating_enabled=True)
+        if not success:
+            self.valve_exercise_active.pop(zone_id, None)
+            return {"zone_id": zone_id, "status": "failed"}
+
+        if hasattr(self.api, "broadcast_event"):
+            await self.api.broadcast_event({
+                "type": "skill_valve_exercise",
+                "zone_id": zone_id,
+                "status": "started",
+                "duration_minutes": dur_min,
+            })
+
+        async def _finish_after_duration():
+            try:
+                await asyncio.sleep(dur_min * 60)
+                await self.restore_valve_exercise(zone_id, completed=True)
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.error(f"[Skill:ValveExercise] Error completing flush for zone {zone_id}: {e}")
+
+        if wait:
+            await _finish_after_duration()
+            return {"zone_id": zone_id, "status": "completed", "duration_minutes": dur_min}
+
+        task = asyncio.create_task(_finish_after_duration())
+        if zone_id in self.valve_exercise_active:
+            self.valve_exercise_active[zone_id]["task"] = task
+
+        return {"zone_id": zone_id, "status": "started", "duration_minutes": dur_min}
+
+    async def restore_valve_exercise(self, zone_id: int, completed: bool = True):
+        """Restore zone heating back to its previous state after a valve flush."""
+        info = self.valve_exercise_active.pop(zone_id, None)
+        if info:
+            task = info.get("task")
+            if task and not task.done() and asyncio.current_task() is not task:
+                task.cancel()
+
+        if completed:
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn = self._get_connection()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO zone_valve_exercise (zone_id, last_exercised_at, exercise_count, updated_at)
+                    VALUES (?, ?, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT(zone_id) DO UPDATE SET
+                        last_exercised_at = excluded.last_exercised_at,
+                        exercise_count = zone_valve_exercise.exercise_count + 1,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (zone_id, now_str),
+                )
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+
+        if self.api:
+            away_st = self.get_away_status()
+            scheduler = getattr(self.api, "scheduler", None)
+            is_sched = False
+            if scheduler and hasattr(scheduler, "get_zone_schedule"):
+                try:
+                    sched_cfg = scheduler.get_zone_schedule(zone_id)
+                    if asyncio.iscoroutine(sched_cfg):
+                        sched_cfg = await sched_cfg
+                    if isinstance(sched_cfg, dict):
+                        is_sched = sched_cfg.get("enabled", False)
+                except Exception:
+                    is_sched = False
+
+            if away_st.get("enabled") and away_st.get("is_away"):
+                await self.api.set_zone_temperature(zone_id, away_st.get("away_temp", 16.0), heating_enabled=True)
+            elif is_sched and scheduler:
+                await scheduler.evaluate_zone(zone_id, force=True)
+            elif info:
+                orig_temp = info.get("saved_temp", 20.0)
+                orig_mode = info.get("saved_mode", 0)
+                await self.api.set_zone_temperature(zone_id, orig_temp, heating_enabled=(orig_mode != 0))
+
+            if hasattr(self.api, "broadcast_event"):
+                await self.api.broadcast_event({
+                    "type": "skill_valve_exercise",
+                    "zone_id": zone_id,
+                    "status": "completed" if completed else "cancelled",
+                })
+
+        logger.info(f"[Skill:ValveExercise] Restored zone {zone_id} (completed={completed})")
+
+    async def run_valve_exercise(
+        self,
+        zone_id: Optional[int] = None,
+        trigger: str = "manual",
+    ) -> Dict[str, Any]:
+        """Run valve exercise on one specific zone or all heating zones."""
+        if zone_id is not None:
+            res = await self.exercise_zone(zone_id, trigger=trigger, wait=False)
+            return {"status": res.get("status"), "zones": [zone_id], "details": {zone_id: res}}
+
+        statuses = self.get_all_valve_exercise_status()
+        target_zones = list(statuses.keys())
+        if not target_zones:
+            return {"status": "no_zones", "zones": []}
+
+        skill = self.get_skill(SKILL_VALVE_EXERCISE)
+        cfg = skill["config"] if skill else {}
+        stagger = bool(cfg.get("stagger_zones", True))
+
+        if not stagger:
+            results = {}
+            for zid in target_zones:
+                results[zid] = await self.exercise_zone(zid, trigger=trigger, wait=False)
+            return {"status": "started", "staggered": False, "zones": target_zones, "details": results}
+
+        # Staggered sequential execution in background
+        if self.valve_exercise_batch_task and not self.valve_exercise_batch_task.done():
+            return {"status": "already_running", "staggered": True, "zones": target_zones}
+
+        async def _run_staggered():
+            try:
+                for zid in target_zones:
+                    await self.exercise_zone(zid, trigger=trigger, wait=True)
+                    await asyncio.sleep(2)
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.error(f"[Skill:ValveExercise] Staggered batch failed: {e}")
+
+        self.valve_exercise_batch_task = asyncio.create_task(_run_staggered())
+        return {"status": "started", "staggered": True, "zones": target_zones}
+
+    async def cancel_valve_exercise(self, zone_id: Optional[int] = None) -> Dict[str, Any]:
+        """Cancel active or queued valve exercises and restore normal zone states."""
+        if zone_id is None:
+            if self.valve_exercise_batch_task and not self.valve_exercise_batch_task.done():
+                self.valve_exercise_batch_task.cancel()
+            active_ids = list(self.valve_exercise_active.keys())
+            for zid in active_ids:
+                await self.restore_valve_exercise(zid, completed=False)
+            return {"status": "cancelled", "zones": active_ids}
+
+        await self.restore_valve_exercise(zone_id, completed=False)
+        return {"status": "cancelled", "zones": [zone_id]}
+
+    async def check_and_run_valve_exercise(self, now: Optional[datetime.datetime] = None) -> List[int]:
+        """Periodic check called by LocalScheduler to trigger summer valve flush when due."""
+        if not self.is_skill_enabled(SKILL_VALVE_EXERCISE):
+            return []
+        if self.valve_exercise_active or (self.valve_exercise_batch_task and not self.valve_exercise_batch_task.done()):
+            return []
+
+        now_dt = now or datetime.datetime.now()
+        skill = self.get_skill(SKILL_VALVE_EXERCISE)
+        cfg = skill["config"] if skill else {}
+        preferred_hour = int(cfg.get("preferred_hour", 12))
+
+        if now_dt.hour != preferred_hour:
+            return []
+
+        statuses = self.get_all_valve_exercise_status(now=now_dt)
+        due_zones = [zid for zid, st in statuses.items() if st.get("needs_exercise")]
+        if not due_zones:
+            return []
+
+        logger.info(f"[Skill:ValveExercise] Scheduled summer flush due for zones: {due_zones}")
+        stagger = bool(cfg.get("stagger_zones", True))
+        if stagger:
+            async def _run_due():
+                try:
+                    for zid in due_zones:
+                        await self.exercise_zone(zid, trigger="auto", wait=True)
+                        await asyncio.sleep(2)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    logger.error(f"[Skill:ValveExercise] Scheduled flush error: {e}")
+
+            self.valve_exercise_batch_task = asyncio.create_task(_run_due())
+        else:
+            for zid in due_zones:
+                await self.exercise_zone(zid, trigger="auto", wait=False)
+
+        return due_zones
