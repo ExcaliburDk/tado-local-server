@@ -173,6 +173,7 @@ class TestSkillsManager:
         })
         diag_warn = mgr.get_diagnostics()
         assert diag_warn["status"] == "warning"
+        assert len(diag_warn["anomalies"]) >= 1
 
     def test_adaptive_thermal_learning_realtime(self, skills_db):
         mgr = SkillsManager(skills_db)
@@ -258,4 +259,3 @@ class TestSkillsManager:
         reset_prof = mgr.reset_zone_thermal_profile(1)
         assert reset_prof["sample_count"] == 0
         assert reset_prof["heating_rate_c_per_hour"] == 1.5
-        assert len(diag_warn["anomalies"]) >= 1
