@@ -173,4 +173,89 @@ class TestSkillsManager:
         })
         diag_warn = mgr.get_diagnostics()
         assert diag_warn["status"] == "warning"
+
+    def test_adaptive_thermal_learning_realtime(self, skills_db):
+        mgr = SkillsManager(skills_db)
+
+        # Insert zone row for foreign key satisfaction
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name) VALUES (1, 'Living Room')")
+        conn.commit()
+        conn.close()
+
+        # Session 1: heats 18.0 -> 21.0 in 60 minutes -> 3.0 °C/h
+        t0 = 1000000.0
+        mgr.record_thermal_sample(1, cur_heating=1, current_temp=18.0, target_temp=21.0, now=t0)
+        mgr.record_thermal_sample(1, cur_heating=1, current_temp=19.5, target_temp=21.0, now=t0 + 1800)
+        res = mgr.record_thermal_sample(1, cur_heating=1, current_temp=21.0, target_temp=21.0, now=t0 + 3600)
+        assert res == 3.0
+
+        prof = mgr.get_zone_thermal_profile(1)
+        assert prof["sample_count"] == 1
+        assert prof["heating_rate_c_per_hour"] == 3.0
+
+        # Session 2: heats 19.0 -> 20.0 in 30 minutes (2.0 °C/h), then heating stops
+        t1 = t0 + 7200
+        mgr.record_thermal_sample(1, cur_heating=1, current_temp=19.0, target_temp=21.0, now=t1)
+        mgr.record_thermal_sample(1, cur_heating=1, current_temp=20.0, target_temp=21.0, now=t1 + 1800)
+        res2 = mgr.record_thermal_sample(1, cur_heating=0, current_temp=20.0, target_temp=21.0, now=t1 + 1860)
+        assert res2 == 2.0
+
+        prof2 = mgr.get_zone_thermal_profile(1)
+        assert prof2["sample_count"] == 2
+        # EMA with alpha=0.4 when sample_count < 3: 0.6*3.0 + 0.4*2.0 = 2.6
+        assert prof2["heating_rate_c_per_hour"] == 2.6
+
+        # Adaptive preheat check: deficit 2.5°C / 2.6°C/h * 60 + 5 buffer = 63 min
+        assert mgr.check_early_start(1, current_temp=18.5, next_block_temp=21.0, minutes_until_block=60) == 21.0
+        assert mgr.check_early_start(1, current_temp=18.5, next_block_temp=21.0, minutes_until_block=75) is None
+
+    def test_adaptive_learning_ignores_open_window(self, skills_db):
+        mgr = SkillsManager(skills_db)
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name) VALUES (1, 'Living Room')")
+        conn.commit()
+        conn.close()
+
+        t0 = 1000000.0
+        mgr.record_thermal_sample(1, cur_heating=1, current_temp=18.0, target_temp=21.0, now=t0)
+        mgr.window_saved_states[1] = {"target_temperature": 21.0}
+        mgr.record_thermal_sample(1, cur_heating=1, current_temp=19.0, target_temp=21.0, now=t0 + 1800)
+        assert 1 not in mgr.thermal_sessions
+        assert mgr.get_zone_thermal_profile(1)["sample_count"] == 0
+
+    def test_learn_from_history_and_reset(self, skills_db):
+        mgr = SkillsManager(skills_db)
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (1, 'Kitchen', 10)")
+        conn.execute(
+            "INSERT INTO devices (device_id, serial_number, aid, zone_id, device_type, name) VALUES (10, 'SN1', 1, 1, 'VA02', 'Kitchen TRV')"
+        )
+        # Simulate 1.0°C rise in 30 minutes (2.0 °C/h)
+        conn.execute(
+            "INSERT INTO device_state_history (device_id, timestamp_bucket, current_temperature, target_temperature, current_heating_cooling_state, window) VALUES (10, '20261125060000', 19.0, 20.0, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO device_state_history (device_id, timestamp_bucket, current_temperature, target_temperature, current_heating_cooling_state, window) VALUES (10, '20261125061500', 19.5, 20.0, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO device_state_history (device_id, timestamp_bucket, current_temperature, target_temperature, current_heating_cooling_state, window) VALUES (10, '20261125063000', 20.0, 20.0, 1, 0)"
+        )
+        conn.commit()
+        conn.close()
+
+        learned = mgr.learn_from_history(zone_id=1, days=None)
+        assert learned == 1
+        prof = mgr.get_zone_thermal_profile(1)
+        assert prof["sample_count"] == 1
+        assert prof["heating_rate_c_per_hour"] == 2.0
+
+        # Switch to fixed mode disables adaptive preheat lookahead
+        mgr.update_zone_thermal_config(1, adaptive_enabled=False, max_preheat_minutes=90)
+        assert mgr.check_early_start(1, current_temp=18.0, next_block_temp=20.0, minutes_until_block=45) is None
+
+        # Reset clears samples
+        reset_prof = mgr.reset_zone_thermal_profile(1)
+        assert reset_prof["sample_count"] == 0
+        assert reset_prof["heating_rate_c_per_hour"] == 1.5
         assert len(diag_warn["anomalies"]) >= 1

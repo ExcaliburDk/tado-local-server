@@ -2254,6 +2254,53 @@
                             Calculating indoor climate data...
                         </div>
                     </div>
+
+                    <div class="skills-zone-card" style="margin-top:12px;">
+                        <div class="skills-zone-header">
+                            <div>
+                                <h3 style="margin:0; font-size:15px;">⏱️ Adaptive Early Start</h3>
+                                <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">Learns how fast this room heats up so scheduled temperatures are reached on time.</div>
+                            </div>
+                            <span id="zone-thermal-status-pill" class="pill-badge">Learning</span>
+                        </div>
+                        <div style="margin-top:12px; display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+                            <div style="background:var(--bg-primary); padding:10px; border-radius:8px; text-align:center;">
+                                <div style="font-size:11px; color:var(--text-secondary);">Learned Heating Rate</div>
+                                <div id="zone-thermal-rate" style="font-size:18px; font-weight:700; color:var(--text-primary); margin-top:2px;">1.5 °C/h</div>
+                            </div>
+                            <div style="background:var(--bg-primary); padding:10px; border-radius:8px; text-align:center;">
+                                <div style="font-size:11px; color:var(--text-secondary);">Time per +1°C Rise</div>
+                                <div id="zone-thermal-min-per-deg" style="font-size:18px; font-weight:700; color:var(--text-primary); margin-top:2px;">~40 min</div>
+                            </div>
+                        </div>
+                        <div style="margin-top:12px; display:flex; align-items:center; justify-content:space-between; gap:10px;">
+                            <label style="font-size:13px; color:var(--text-primary);">Adaptive Learning Enabled:</label>
+                            <label class="switch-toggle-label">
+                                <input type="checkbox" id="zone-adaptive-toggle" checked onchange="saveZoneEarlyStartSettings()">
+                                <span class="switch-slider"></span>
+                            </label>
+                        </div>
+                        <div style="margin-top:10px; display:flex; align-items:center; justify-content:space-between; gap:10px;">
+                            <label style="font-size:13px; color:var(--text-primary);">Max Preheat Lead Time:</label>
+                            <div style="display:flex; align-items:center; gap:6px;">
+                                <select id="zone-max-preheat" class="skill-config-select">
+                                    <option value="30">30 minutes</option>
+                                    <option value="60">60 minutes</option>
+                                    <option value="90">90 minutes</option>
+                                    <option value="120">120 minutes (Default)</option>
+                                    <option value="180">180 minutes</option>
+                                </select>
+                                <button class="btn btn-secondary btn-sm" onclick="saveZoneEarlyStartSettings()">Save</button>
+                            </div>
+                        </div>
+                        <div style="margin-top:12px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span id="zone-thermal-samples" style="font-size:12px; color:var(--text-secondary);">Based on 0 heating sessions</span>
+                            <div style="display:flex; gap:6px;">
+                                <button class="btn btn-secondary btn-sm" onclick="learnZoneThermalHistory(currentZone.zone_id)" title="Analyze historical logs for this room">📊 Learn History</button>
+                                <button class="btn btn-secondary btn-sm" onclick="resetZoneThermalProfile(currentZone.zone_id)" title="Reset learned speed back to defaults">↺ Reset</button>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -2272,28 +2319,6 @@
                 </div>
                 <div id="history-loading" class="loading" style="display: none;">Loading history...</div>
                 <div id="history-error" class="history-error" style="display: none;"></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Skills Manager Modal -->
-    <div class="modal" id="skills-modal" style="display: none;">
-        <div class="modal-content skills-modal-content">
-            <div class="modal-header">
-                <div class="modal-header-top">
-                    <div class="modal-title-wrap">
-                        <h2 class="modal-title">⚡ Tado Skills & Automation</h2>
-                        <span class="modal-current-badge">Offline & Local</span>
-                    </div>
-                    <div class="modal-header-actions">
-                        <button class="modal-close-btn" onclick="closeSkillsModal()" title="Close dialog">✕</button>
-                    </div>
-                </div>
-                <div class="skills-subtitle">Intelligent heating features running locally on your LAN without cloud subscriptions.</div>
-            </div>
-
-            <div class="skills-list" id="skills-list" style="margin-top:16px;">
-                <div class="loading">Loading skills...</div>
             </div>
         </div>
     </div>
@@ -3790,21 +3815,28 @@
             const listEl = document.getElementById('skills-list');
             listEl.innerHTML = '<div class="loading">Loading skills and diagnostics...</div>';
             try {
-                const [skillsRes, diagRes, winRes, comfortRes] = await Promise.all([
+                const [skillsRes, diagRes, winRes, comfortRes, earlyRes] = await Promise.all([
                     fetch('/api/skills').then(r => r.json()),
                     fetch('/api/skills/diagnostics').then(r => r.json()).catch(() => ({ anomalies: [], low_batteries: [] })),
                     fetch('/api/skills/open_window').then(r => r.json()).catch(() => ({ active_windows: {} })),
-                    fetch('/api/skills/air_comfort').then(r => r.json()).catch(() => ({ air_comfort: {} }))
+                    fetch('/api/skills/air_comfort').then(r => r.json()).catch(() => ({ air_comfort: {} })),
+                    fetch('/api/skills/early_start').then(r => r.json()).catch(() => ({ profiles: {} }))
                 ]);
 
                 allSkillsData = skillsRes.skills || {};
-                renderSkillsList(allSkillsData, diagRes, winRes.active_windows || {}, comfortRes.air_comfort || {});
+                renderSkillsList(
+                    allSkillsData,
+                    diagRes,
+                    winRes.active_windows || {},
+                    comfortRes.air_comfort || {},
+                    earlyRes.profiles || {}
+                );
             } catch (e) {
                 listEl.innerHTML = `<div class="history-error">Error loading skills: ${e.message}</div>`;
             }
         }
 
-        function renderSkillsList(skills, diag, activeWindows, airComfort) {
+        function renderSkillsList(skills, diag, activeWindows, airComfort, thermalProfiles = {}) {
             const listEl = document.getElementById('skills-list');
             const keys = ['open_window', 'away_mode', 'early_start', 'air_comfort', 'care_protect'];
             
@@ -3873,16 +3905,51 @@
                         </div>
                     `;
                 } else if (k === 'early_start') {
+                    const profRows = Object.values(thermalProfiles).map(p => {
+                        const statusTxt = p.sample_count > 0
+                            ? `${p.heating_rate_c_per_hour} °C/h (~${p.minutes_per_degree}m/°C) • ${p.sample_count} samples`
+                            : `Learning (fallback ${cfg.lookahead_minutes || 30}m)`;
+                        return `
+                            <div class="diag-item" style="justify-content:space-between;">
+                                <div><strong>${p.zone_name || ('Zone ' + p.zone_id)}:</strong></div>
+                                <span style="font-size:12px; color:var(--text-secondary);">${statusTxt}</span>
+                            </div>
+                        `;
+                    }).join('');
+
                     extraHtml = `
                         <div class="skill-config-body">
                             <div class="skill-config-row">
-                                <span>Preheat Lookahead:</span>
+                                <span>Adaptive Thermal Learning:</span>
+                                <label class="switch-toggle-label">
+                                    <input type="checkbox" ${cfg.adaptive_learning !== false ? 'checked' : ''} onchange="updateSkillConfigParam('${k}', 'adaptive_learning', this.checked)">
+                                    <span class="switch-slider"></span>
+                                </label>
+                            </div>
+                            <div class="skill-config-row">
+                                <span>Fallback Lookahead (unlearned):</span>
                                 <select class="skill-config-select" onchange="updateSkillConfigParam('${k}', 'lookahead_minutes', parseInt(this.value, 10))">
                                     <option value="15" ${cfg.lookahead_minutes === 15 ? 'selected' : ''}>15 minutes</option>
-                                    <option value="30" ${cfg.lookahead_minutes === 30 ? 'selected' : ''}>30 minutes (Recommended)</option>
+                                    <option value="30" ${(cfg.lookahead_minutes === 30 || !cfg.lookahead_minutes) ? 'selected' : ''}>30 minutes (Recommended)</option>
                                     <option value="45" ${cfg.lookahead_minutes === 45 ? 'selected' : ''}>45 minutes</option>
                                     <option value="60" ${cfg.lookahead_minutes === 60 ? 'selected' : ''}>60 minutes</option>
                                 </select>
+                            </div>
+                            <div class="skill-config-row">
+                                <span>Default Max Preheat Cap:</span>
+                                <select class="skill-config-select" onchange="updateSkillConfigParam('${k}', 'default_max_preheat', parseInt(this.value, 10))">
+                                    <option value="60" ${cfg.default_max_preheat === 60 ? 'selected' : ''}>60 minutes</option>
+                                    <option value="90" ${cfg.default_max_preheat === 90 ? 'selected' : ''}>90 minutes</option>
+                                    <option value="120" ${(cfg.default_max_preheat === 120 || !cfg.default_max_preheat) ? 'selected' : ''}>120 minutes (Default)</option>
+                                    <option value="180" ${cfg.default_max_preheat === 180 ? 'selected' : ''}>180 minutes</option>
+                                </select>
+                            </div>
+                            <div style="margin-top:8px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                    <span style="font-size:12px; font-weight:600; color:var(--text-secondary);">Learned Room Heating Speeds:</span>
+                                    <button class="btn btn-secondary btn-sm" onclick="learnZoneThermalHistory(null)">📊 Learn from History</button>
+                                </div>
+                                ${profRows || '<div style="font-size:12px; color:var(--text-secondary);">No zones available yet.</div>'}
                             </div>
                         </div>
                     `;
@@ -4031,6 +4098,103 @@
                     moldPill.textContent = 'Optimal';
                     adviceEl.textContent = 'Indoor humidity and temperature are within ideal comfort ranges.';
                 }
+            }
+
+            // Adaptive Early Start thermal learning section
+            const tp = zone.thermal_profile || {
+                heating_rate_c_per_hour: 1.5,
+                minutes_per_degree: 40,
+                sample_count: 0,
+                max_preheat_minutes: 120,
+                adaptive_enabled: true
+            };
+            const thermalPill = document.getElementById('zone-thermal-status-pill');
+            const thermalRateEl = document.getElementById('zone-thermal-rate');
+            const thermalMinEl = document.getElementById('zone-thermal-min-per-deg');
+            const thermalSamplesEl = document.getElementById('zone-thermal-samples');
+            const adaptiveToggle = document.getElementById('zone-adaptive-toggle');
+            const maxPreheatSelect = document.getElementById('zone-max-preheat');
+
+            if (thermalRateEl) thermalRateEl.textContent = `${tp.heating_rate_c_per_hour} °C/h`;
+            if (thermalMinEl) thermalMinEl.textContent = `~${Math.round(tp.minutes_per_degree || 40)} min`;
+            if (thermalSamplesEl) thermalSamplesEl.textContent = `Based on ${tp.sample_count} heating session${tp.sample_count === 1 ? '' : 's'}`;
+            if (adaptiveToggle) adaptiveToggle.checked = tp.adaptive_enabled !== false;
+            if (maxPreheatSelect && tp.max_preheat_minutes) {
+                maxPreheatSelect.value = String(tp.max_preheat_minutes);
+            }
+            if (thermalPill) {
+                if (tp.adaptive_enabled === false) {
+                    thermalPill.className = 'pill-badge';
+                    thermalPill.style.color = 'var(--text-secondary)';
+                    thermalPill.textContent = 'Fixed Mode';
+                } else if (tp.sample_count > 0) {
+                    thermalPill.className = 'pill-badge';
+                    thermalPill.style.color = '#10b981';
+                    thermalPill.textContent = `Adaptive (${tp.sample_count} samples)`;
+                } else {
+                    thermalPill.className = 'pill-badge';
+                    thermalPill.style.color = '#f59e0b';
+                    thermalPill.textContent = 'Collecting Data';
+                }
+            }
+        }
+
+        async function saveZoneEarlyStartSettings() {
+            if (!currentZone) return;
+            const adaptive = document.getElementById('zone-adaptive-toggle').checked;
+            const maxPreheat = parseInt(document.getElementById('zone-max-preheat').value, 10);
+            try {
+                const res = await fetch(`/api/skills/early_start/${currentZone.zone_id}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ adaptive_enabled: adaptive, max_preheat_minutes: maxPreheat })
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    currentZone.thermal_profile = data.profile;
+                    updateZoneSkillsTab(currentZone);
+                    showSuccess('Early Start room settings saved');
+                }
+            } catch (e) {
+                showError('Failed saving Early Start settings: ' + e.message);
+            }
+        }
+
+        async function learnZoneThermalHistory(zoneId) {
+            try {
+                const query = zoneId !== null ? `?zone_id=${zoneId}&force=true` : '?force=true';
+                const res = await fetch(`/api/skills/early_start/learn_history${query}`, { method: 'POST' });
+                if (res.ok) {
+                    const data = await res.json();
+                    showSuccess(`Analyzed history: learned ${data.learned_sessions} heating session(s)`);
+                    if (zoneId !== null && currentZone && currentZone.zone_id === zoneId && data.profiles[zoneId]) {
+                        currentZone.thermal_profile = data.profiles[zoneId];
+                        updateZoneSkillsTab(currentZone);
+                    }
+                    if (document.getElementById('skills-modal').style.display === 'flex') {
+                        loadSkillsData();
+                    }
+                    loadZones();
+                }
+            } catch (e) {
+                showError('Failed learning from history: ' + e.message);
+            }
+        }
+
+        async function resetZoneThermalProfile(zoneId) {
+            try {
+                const res = await fetch(`/api/skills/early_start/${zoneId}/reset`, { method: 'POST' });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (currentZone && currentZone.zone_id === zoneId) {
+                        currentZone.thermal_profile = data.profile;
+                        updateZoneSkillsTab(currentZone);
+                    }
+                    showSuccess('Learned thermal profile reset');
+                    loadZones();
+                }
+            } catch (e) {
+                showError('Failed resetting thermal profile: ' + e.message);
             }
         }
 

@@ -306,7 +306,8 @@ class LocalScheduler:
         now: Optional[datetime.datetime] = None
     ) -> Optional[Tuple[Dict[str, Any], int]]:
         """
-        Find the next schedule block today after current time and return (block, minutes_until_start).
+        Find the next schedule block (today or first block tomorrow across midnight)
+        after current time and return (block, minutes_until_start).
         """
         now = now or datetime.datetime.now()
         current_weekday = now.weekday()
@@ -346,6 +347,23 @@ class LocalScheduler:
                 block_min = int(parts[0]) * 60 + int(parts[1])
                 diff_min = block_min - now_minutes
                 return b, diff_min
+
+        # Wrap across midnight: check tomorrow's first block
+        tomorrow_weekday = (current_weekday + 1) % 7
+        tomorrow_blocks = [
+            b for b in all_blocks
+            if b["day_of_week"] == tomorrow_weekday or b["day_of_week"] == -1
+        ]
+        tomorrow_specific = [b for b in tomorrow_blocks if b["day_of_week"] == tomorrow_weekday]
+        tomorrow_pool = tomorrow_specific if tomorrow_specific else tomorrow_blocks
+        tomorrow_pool.sort(key=lambda x: x["start_time"])
+
+        if tomorrow_pool:
+            b = tomorrow_pool[0]
+            parts = b["start_time"].split(":")
+            block_min = int(parts[0]) * 60 + int(parts[1])
+            diff_min = (1440 - now_minutes) + block_min
+            return b, diff_min
 
         return None
 

@@ -80,6 +80,13 @@ class TadoLocalAPI:
         self.is_initializing = True
         await self.refresh_accessories()
         await self.initialize_device_states()
+        if hasattr(self, 'skills_manager') and self.skills_manager and hasattr(self.skills_manager, 'learn_from_history'):
+            try:
+                learned = self.skills_manager.learn_from_history()
+                if learned > 0:
+                    logger.info(f"Bootstrapped adaptive thermal profiles from {learned} historical heating sessions")
+            except Exception as e:
+                logger.debug(f"Could not bootstrap thermal history: {e}")
         self.is_initializing = False
         await self.setup_event_listeners()
         await self.scheduler.start()
@@ -572,14 +579,39 @@ class TadoLocalAPI:
                             self.skills_manager.handle_temperature_update_for_window(device_id, device_info, char_type)
                         )
                         leader_state = self.state_manager.get_current_state(device_id)
-                        cur_heating = leader_state.get('current_heating_cooling_state', 0) if leader_state else 0
-                        cur_temp = leader_state.get('current_temperature') if leader_state else None
+                        cur_heating = leader_state.get('current_heating_cooling_state', 0) if isinstance(leader_state, dict) else 0
+                        cur_temp = leader_state.get('current_temperature') if isinstance(leader_state, dict) else None
                         self.skills_manager.check_heating_stall(device_info.get('zone_id'), cur_heating, cur_temp)
                     # Zone leader - just show zone name
                     logger.info(f"[{src}] {zone_name} | {char_name}: {last_value} -> {value}")
                 else:
                     # Non-leader device - show zone + device to distinguish multiple devices
                     logger.info(f"[{src}] {zone_name} ({device_name}) | {char_name}: {last_value} -> {value}")
+
+                # Feed adaptive Early Start thermal learning on temperature or heating state updates
+                zone_id = device_info.get('zone_id') if isinstance(device_info, dict) else None
+                if (
+                    isinstance(zone_id, int)
+                    and hasattr(self, 'skills_manager')
+                    and self.skills_manager
+                    and hasattr(self.skills_manager, 'record_thermal_sample')
+                    and char_name in ['CurrentTemperature', 'CurrentHeatingCoolingState', 'TargetTemperature', 'TargetHeatingCoolingState']
+                ):
+                    zinfo = self.state_manager.zone_cache.get(zone_id, {}) if isinstance(getattr(self.state_manager, 'zone_cache', None), dict) else {}
+                    leader_id = zinfo.get('leader_device_id') or device_id
+                    l_state = self.state_manager.get_current_state(leader_id)
+                    if isinstance(l_state, dict):
+                        z_temp = l_state.get('current_temperature')
+                        z_target = l_state.get('target_temperature')
+                        z_heating = l_state.get('current_heating_cooling_state', 0)
+                        if z_heating != 1 and isinstance(getattr(self.state_manager, 'device_info_cache', None), dict):
+                            for d_id, d_meta in self.state_manager.device_info_cache.items():
+                                if d_meta.get('zone_id') == zone_id:
+                                    d_state = self.state_manager.get_current_state(d_id)
+                                    if isinstance(d_state, dict) and d_state.get('current_heating_cooling_state') == 1:
+                                        z_heating = 1
+                                        break
+                        self.skills_manager.record_thermal_sample(zone_id, z_heating, z_temp, z_target)
 
             # Send to event stream for clients (always, even during init)
             # Don't send raw characteristic events anymore - we'll send aggregated state changes

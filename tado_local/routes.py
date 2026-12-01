@@ -147,6 +147,12 @@ class AwayModeRequest(BaseModel):
     away_temp: Optional[float] = None
 
 
+class EarlyStartZoneConfigRequest(BaseModel):
+    max_preheat_minutes: Optional[int] = Field(default=None, ge=10, le=360)
+    adaptive_enabled: Optional[bool] = None
+    heating_rate_c_per_hour: Optional[float] = Field(default=None, ge=0.2, le=10.0)
+
+
 def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=None):
     """Register all API routes.
 
@@ -541,6 +547,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         skills = getattr(tado_api, 'skills_manager', None)
         away_status = None
         open_windows = {}
+        thermal_profiles = {}
         if skills:
             if hasattr(skills, 'get_away_status'):
                 try:
@@ -554,6 +561,13 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     res = skills.get_open_window_status()
                     if isinstance(res, dict):
                         open_windows = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_thermal_profiles'):
+                try:
+                    res = skills.get_all_thermal_profiles()
+                    if isinstance(res, dict):
+                        thermal_profiles = res
                 except Exception:
                     pass
 
@@ -674,6 +688,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'local_schedule_enabled': bool(sched_summary.get(zone_id, {}).get('enabled', False)) if isinstance(sched_summary, dict) and isinstance(sched_summary.get(zone_id), dict) else False,
                 'open_window_active': bool(open_windows.get(zone_id)) if isinstance(open_windows, dict) else False,
                 'open_window_remaining': open_windows.get(zone_id, {}).get('remaining_seconds') if isinstance(open_windows, dict) and isinstance(open_windows.get(zone_id), dict) else None,
+                'thermal_profile': thermal_profiles.get(zone_id) if isinstance(thermal_profiles, dict) else None,
                 'state': state_summary
             })
 
@@ -1697,6 +1712,99 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             return skills.get_diagnostics()
         except Exception as e:
             logger.error(f"Error getting diagnostics: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/skills/early_start", tags=["Skills"])
+    async def get_early_start_profiles(api_key: Optional[str] = Depends(get_api_key)):
+        """Get adaptive Early Start thermal learning profiles for all zones."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            return {
+                "skill": skills.get_skill("early_start"),
+                "profiles": skills.get_all_thermal_profiles(),
+            }
+        except Exception as e:
+            logger.error(f"Error getting early start profiles: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/skills/early_start/learn_history", tags=["Skills"])
+    async def learn_all_early_start_history(
+        zone_id: Optional[int] = None,
+        days: int = 30,
+        force: bool = True,
+        api_key: Optional[str] = Depends(get_api_key)
+    ):
+        """Analyze stored temperature history to learn heating speeds for all or a single zone."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            if force and zone_id is not None:
+                skills.reset_zone_thermal_profile(zone_id)
+            elif force and zone_id is None:
+                for zid in list(skills.get_all_thermal_profiles().keys()):
+                    skills.reset_zone_thermal_profile(zid)
+            learned = skills.learn_from_history(zone_id=zone_id, days=days, force=force)
+            return {
+                "learned_sessions": learned,
+                "profiles": skills.get_all_thermal_profiles(),
+            }
+        except Exception as e:
+            logger.error(f"Error learning thermal history: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/skills/early_start/{zone_id}", tags=["Skills"])
+    async def get_zone_early_start_profile(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Get adaptive Early Start thermal learning profile for a specific zone."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            return {"profile": skills.get_zone_thermal_profile(zone_id)}
+        except Exception as e:
+            logger.error(f"Error getting early start profile for zone {zone_id}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/skills/early_start/{zone_id}", tags=["Skills"])
+    async def update_zone_early_start_profile(
+        zone_id: int,
+        request: EarlyStartZoneConfigRequest,
+        api_key: Optional[str] = Depends(get_api_key)
+    ):
+        """Update per-zone Early Start settings (max preheat, adaptive toggle, or rate calibration)."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            profile = skills.update_zone_thermal_config(
+                zone_id=zone_id,
+                max_preheat_minutes=request.max_preheat_minutes,
+                adaptive_enabled=request.adaptive_enabled,
+                heating_rate_c_per_hour=request.heating_rate_c_per_hour,
+            )
+            return {"profile": profile}
+        except Exception as e:
+            logger.error(f"Error updating early start profile for zone {zone_id}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/skills/early_start/{zone_id}/reset", tags=["Skills"])
+    async def reset_zone_early_start_profile(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Reset learned thermal heating rate and samples for a zone."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills:
+            raise HTTPException(status_code=503, detail="Skills manager not available")
+        try:
+            profile = skills.reset_zone_thermal_profile(zone_id)
+            return {"profile": profile}
+        except Exception as e:
+            logger.error(f"Error resetting early start profile for zone {zone_id}: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.get("/devices", tags=["Devices"])

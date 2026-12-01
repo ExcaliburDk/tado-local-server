@@ -63,12 +63,15 @@ DEFAULT_SKILLS_META = {
     },
     SKILL_EARLY_START: {
         "name": "Early Start",
-        "description": "Intelligently starts preheating before scheduled time blocks so rooms reach target temperature on time.",
+        "description": "Intelligently learns how fast each room heats up and starts preheating dynamically before scheduled blocks.",
         "icon": "⏱️",
         "default_enabled": True,
         "default_config": {
             "lookahead_minutes": 30,
             "min_temp_deficit": 0.5,
+            "adaptive_learning": True,
+            "default_max_preheat": 120,
+            "preheat_buffer_minutes": 5,
         },
     },
     SKILL_AIR_COMFORT: {
@@ -106,6 +109,7 @@ class SkillsManager:
         self.window_open_timestamps: Dict[int, float] = {}  # zone_id -> opened_at timestamp
         self.away_saved_states: Dict[int, Dict[str, Any]] = {}  # zone_id -> saved state
         self.heating_start_times: Dict[int, Dict[str, Any]] = {}  # zone_id -> {'time': ts, 'start_temp': temp}
+        self.thermal_sessions: Dict[int, Dict[str, Any]] = {}  # zone_id -> active heating ramp session
 
         self._ensure_default_skills()
 
@@ -535,8 +539,487 @@ class SkillsManager:
         return self.get_away_status()
 
     # -------------------------------------------------------------------------
-    # Skill 3: Early Start Preheating
+    # Skill 3: Early Start Preheating & Adaptive Thermal Learning
     # -------------------------------------------------------------------------
+
+    def get_zone_thermal_profile(self, zone_id: int) -> Dict[str, Any]:
+        """Return thermal learning profile for a specific zone."""
+        skill = self.get_skill(SKILL_EARLY_START)
+        cfg = skill["config"] if skill else {}
+        default_max = int(cfg.get("default_max_preheat", 120))
+
+        conn = self._get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT zone_id, heating_rate_c_per_hour, sample_count,
+                       last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
+                FROM zone_thermal_profiles
+                WHERE zone_id = ?
+                """,
+                (zone_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                rate = float(row["heating_rate_c_per_hour"] or 1.5)
+                return {
+                    "zone_id": int(row["zone_id"]),
+                    "heating_rate_c_per_hour": round(rate, 2),
+                    "sample_count": int(row["sample_count"] or 0),
+                    "last_learned_rate": round(float(row["last_learned_rate"]), 2) if row["last_learned_rate"] is not None else None,
+                    "max_preheat_minutes": int(row["max_preheat_minutes"] or default_max),
+                    "adaptive_enabled": bool(row["adaptive_enabled"]),
+                    "minutes_per_degree": round(60.0 / max(0.2, rate), 1),
+                    "updated_at": row["updated_at"],
+                }
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        return {
+            "zone_id": zone_id,
+            "heating_rate_c_per_hour": 1.5,
+            "sample_count": 0,
+            "last_learned_rate": None,
+            "max_preheat_minutes": default_max,
+            "adaptive_enabled": True,
+            "minutes_per_degree": 40.0,
+            "updated_at": None,
+        }
+
+    def get_all_thermal_profiles(self) -> Dict[int, Dict[str, Any]]:
+        """Return thermal profiles for all known zones."""
+        profiles: Dict[int, Dict[str, Any]] = {}
+        zone_ids = set()
+
+        if self.api and getattr(self.api, "state_manager", None) and getattr(self.api.state_manager, "zone_cache", None):
+            zone_ids.update(self.api.state_manager.zone_cache.keys())
+
+        conn = self._get_connection()
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT zone_id FROM zones")
+                for row in cur.fetchall():
+                    zone_ids.add(int(row["zone_id"]))
+            except sqlite3.OperationalError:
+                pass
+            try:
+                cur.execute("SELECT zone_id FROM zone_thermal_profiles")
+                for row in cur.fetchall():
+                    zone_ids.add(int(row["zone_id"]))
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            conn.close()
+
+        for zid in sorted(zone_ids):
+            prof = self.get_zone_thermal_profile(zid)
+            if self.api and getattr(self.api, "state_manager", None) and getattr(self.api.state_manager, "zone_cache", None):
+                zinfo = self.api.state_manager.zone_cache.get(zid)
+                if zinfo:
+                    prof["zone_name"] = zinfo.get("name", f"Zone {zid}")
+            profiles[zid] = prof
+
+        return profiles
+
+    def update_zone_thermal_config(
+        self,
+        zone_id: int,
+        max_preheat_minutes: Optional[int] = None,
+        adaptive_enabled: Optional[bool] = None,
+        heating_rate_c_per_hour: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Update per-zone adaptive Early Start configuration or calibrate heating rate."""
+        current = self.get_zone_thermal_profile(zone_id)
+
+        new_max = (
+            max(10, min(360, int(max_preheat_minutes)))
+            if max_preheat_minutes is not None
+            else current["max_preheat_minutes"]
+        )
+        new_adaptive = (
+            bool(adaptive_enabled)
+            if adaptive_enabled is not None
+            else current["adaptive_enabled"]
+        )
+        new_rate = (
+            round(max(0.2, min(10.0, float(heating_rate_c_per_hour))), 2)
+            if heating_rate_c_per_hour is not None
+            else current["heating_rate_c_per_hour"]
+        )
+        new_samples = current["sample_count"]
+        if heating_rate_c_per_hour is not None and new_samples == 0:
+            new_samples = 1
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_thermal_profiles (
+                    zone_id, heating_rate_c_per_hour, sample_count,
+                    last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    heating_rate_c_per_hour = excluded.heating_rate_c_per_hour,
+                    sample_count = excluded.sample_count,
+                    max_preheat_minutes = excluded.max_preheat_minutes,
+                    adaptive_enabled = excluded.adaptive_enabled,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    zone_id,
+                    new_rate,
+                    new_samples,
+                    current["last_learned_rate"],
+                    new_max,
+                    1 if new_adaptive else 0,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return self.get_zone_thermal_profile(zone_id)
+
+    def reset_zone_thermal_profile(self, zone_id: int) -> Dict[str, Any]:
+        """Reset learned thermal statistics for a zone back to defaults."""
+        self.thermal_sessions.pop(zone_id, None)
+        current = self.get_zone_thermal_profile(zone_id)
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_thermal_profiles (
+                    zone_id, heating_rate_c_per_hour, sample_count,
+                    last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
+                )
+                VALUES (?, 1.5, 0, NULL, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    heating_rate_c_per_hour = 1.5,
+                    sample_count = 0,
+                    last_learned_rate = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, current["max_preheat_minutes"], 1 if current["adaptive_enabled"] else 0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        logger.info(f"[Skill:EarlyStart] Reset learned thermal profile for zone {zone_id}")
+        return self.get_zone_thermal_profile(zone_id)
+
+    def _record_learned_rate(self, zone_id: int, measured_rate: float) -> Dict[str, Any]:
+        """Apply exponential moving average to update a zone's learned heating rate."""
+        clamped_rate = round(max(0.2, min(10.0, float(measured_rate))), 2)
+        profile = self.get_zone_thermal_profile(zone_id)
+        old_rate = profile["heating_rate_c_per_hour"]
+        old_count = profile["sample_count"]
+
+        if old_count == 0:
+            new_rate = clamped_rate
+        else:
+            alpha = 0.4 if old_count < 3 else 0.25
+            new_rate = round((1.0 - alpha) * old_rate + alpha * clamped_rate, 2)
+            new_rate = max(0.2, min(10.0, new_rate))
+
+        new_count = old_count + 1
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_thermal_profiles (
+                    zone_id, heating_rate_c_per_hour, sample_count,
+                    last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    heating_rate_c_per_hour = excluded.heating_rate_c_per_hour,
+                    sample_count = excluded.sample_count,
+                    last_learned_rate = excluded.last_learned_rate,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    zone_id,
+                    new_rate,
+                    new_count,
+                    clamped_rate,
+                    profile["max_preheat_minutes"],
+                    1 if profile["adaptive_enabled"] else 0,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        logger.info(
+            f"[Skill:EarlyStart] Learned zone {zone_id} heating rate: {clamped_rate:.2f}°C/h "
+            f"-> smoothed {new_rate:.2f}°C/h (samples={new_count})"
+        )
+        return self.get_zone_thermal_profile(zone_id)
+
+    def _finalize_thermal_session(self, zone_id: int) -> Optional[float]:
+        """Finalize an active heating ramp session and record if valid."""
+        session = self.thermal_sessions.pop(zone_id, None)
+        if not session:
+            return None
+
+        delta_t = session["peak_temp"] - session["start_temp"]
+        dt_hours = (session["peak_time"] - session["start_time"]) / 3600.0
+
+        # Require meaningful rise (>= 0.4°C) and duration (5 min .. 8 hours) to avoid noise
+        if delta_t >= 0.4 and (5.0 / 60.0) <= dt_hours <= 8.0:
+            measured_rate = delta_t / dt_hours
+            self._record_learned_rate(zone_id, measured_rate)
+            return round(measured_rate, 2)
+
+        return None
+
+    def record_thermal_sample(
+        self,
+        zone_id: Optional[int],
+        cur_heating: Any,
+        current_temp: Any,
+        target_temp: Any = None,
+        now: Optional[float] = None,
+    ) -> Optional[float]:
+        """
+        Track real-time heating sessions for a zone and learn its actual heating speed (°C/h).
+        Returns newly learned rate (°C/h) if a session finalized on this update, else None.
+        """
+        if not isinstance(zone_id, int) or zone_id <= 0:
+            return None
+        if not isinstance(current_temp, (int, float)) or isinstance(current_temp, bool):
+            return None
+        if not isinstance(cur_heating, (int, float)) or isinstance(cur_heating, bool):
+            cur_heating = 0
+
+        valid_target = (
+            float(target_temp)
+            if isinstance(target_temp, (int, float)) and not isinstance(target_temp, bool)
+            else None
+        )
+        cur_temp_f = float(current_temp)
+        ts = float(now) if now is not None else time.time()
+
+        # Never pollute thermal learning while a window is detected open
+        if zone_id in self.window_saved_states:
+            self.thermal_sessions.pop(zone_id, None)
+            return None
+
+        if int(cur_heating) == 1:
+            if zone_id not in self.thermal_sessions:
+                # Start tracking when zone is actively calling for heat below target
+                if valid_target is None or valid_target >= cur_temp_f + 0.3:
+                    self.thermal_sessions[zone_id] = {
+                        "start_time": ts,
+                        "start_temp": cur_temp_f,
+                        "peak_temp": cur_temp_f,
+                        "peak_time": ts,
+                        "target_temp": valid_target,
+                    }
+            else:
+                session = self.thermal_sessions[zone_id]
+                # Discard session if there's an unreasonably long gap without updates (> 2 hours)
+                if ts - session["peak_time"] > 7200:
+                    self.thermal_sessions[zone_id] = {
+                        "start_time": ts,
+                        "start_temp": cur_temp_f,
+                        "peak_temp": cur_temp_f,
+                        "peak_time": ts,
+                        "target_temp": valid_target,
+                    }
+                    return None
+
+                if valid_target is not None:
+                    session["target_temp"] = valid_target
+
+                if cur_temp_f > session["peak_temp"]:
+                    session["peak_temp"] = cur_temp_f
+                    session["peak_time"] = ts
+                elif cur_temp_f < session["start_temp"] - 0.5:
+                    # Cooling override (e.g. door open) before climb started: reset baseline
+                    session["start_time"] = ts
+                    session["start_temp"] = cur_temp_f
+                    session["peak_temp"] = cur_temp_f
+                    session["peak_time"] = ts
+
+                # If target has been reached after a measurable rise, finalize and learn immediately
+                if (
+                    session["target_temp"] is not None
+                    and cur_temp_f >= session["target_temp"]
+                    and (session["peak_temp"] - session["start_temp"]) >= 0.4
+                ):
+                    return self._finalize_thermal_session(zone_id)
+        else:
+            if zone_id in self.thermal_sessions:
+                return self._finalize_thermal_session(zone_id)
+
+        return None
+
+    def learn_from_history(
+        self,
+        zone_id: Optional[int] = None,
+        days: Optional[int] = 30,
+        force: bool = False,
+    ) -> int:
+        """
+        Analyze historical device_state_history data to learn zone heating rates.
+        Returns the number of heating sessions learned.
+        """
+        conn = self._get_connection()
+        learned_sessions = 0
+        try:
+            cur = conn.cursor()
+            if zone_id is not None:
+                cur.execute("SELECT zone_id, leader_device_id FROM zones WHERE zone_id = ?", (zone_id,))
+            else:
+                cur.execute("SELECT zone_id, leader_device_id FROM zones")
+            zone_rows = cur.fetchall()
+
+            cutoff_bucket = None
+            if days is not None and days > 0:
+                cutoff_dt = datetime.datetime.now() - datetime.timedelta(days=days)
+                cutoff_bucket = cutoff_dt.strftime("%Y%m%d%H%M%S")
+
+            for zrow in zone_rows:
+                zid = int(zrow["zone_id"])
+                leader_id = zrow["leader_device_id"]
+                if not force:
+                    prof = self.get_zone_thermal_profile(zid)
+                    if prof["sample_count"] > 0:
+                        continue
+
+                cur.execute("SELECT device_id FROM devices WHERE zone_id = ?", (zid,))
+                dev_ids = [int(r["device_id"]) for r in cur.fetchall()]
+                if not dev_ids and leader_id:
+                    dev_ids = [int(leader_id)]
+                if not dev_ids:
+                    continue
+
+                placeholders = ",".join("?" for _ in dev_ids)
+                params: List[Any] = list(dev_ids)
+                query = f"""
+                    SELECT device_id, timestamp_bucket, current_temperature, target_temperature,
+                           current_heating_cooling_state, window
+                    FROM device_state_history
+                    WHERE device_id IN ({placeholders})
+                """
+                if cutoff_bucket:
+                    query += " AND timestamp_bucket >= ?"
+                    params.append(cutoff_bucket)
+                query += " ORDER BY timestamp_bucket ASC"
+
+                cur.execute(query, params)
+                history_rows = cur.fetchall()
+                if not history_rows:
+                    continue
+
+                # Replay zone timeline
+                self.thermal_sessions.pop(zid, None)
+                zone_temp = None
+                zone_target = None
+                heating_by_dev: Dict[int, int] = {}
+                last_ts = None
+
+                for hrow in history_rows:
+                    bucket = str(hrow["timestamp_bucket"])
+                    if len(bucket) < 14:
+                        continue
+                    try:
+                        ts = datetime.datetime.strptime(bucket[:14], "%Y%m%d%H%M%S").timestamp()
+                    except ValueError:
+                        continue
+
+                    if last_ts is not None and (ts - last_ts) > 3600:
+                        # Large logging gap: close any open ramp cleanly
+                        if self._finalize_thermal_session(zid) is not None:
+                            learned_sessions += 1
+                    last_ts = ts
+
+                    dev_id = int(hrow["device_id"])
+                    if hrow["window"] == 1:
+                        self.thermal_sessions.pop(zid, None)
+                        continue
+
+                    if leader_id is None or dev_id == int(leader_id):
+                        if hrow["current_temperature"] is not None:
+                            zone_temp = float(hrow["current_temperature"])
+                        if hrow["target_temperature"] is not None:
+                            zone_target = float(hrow["target_temperature"])
+
+                    if hrow["current_heating_cooling_state"] is not None:
+                        heating_by_dev[dev_id] = int(hrow["current_heating_cooling_state"])
+
+                    zone_heating = 1 if any(v == 1 for v in heating_by_dev.values()) else 0
+                    if zone_temp is not None:
+                        res = self.record_thermal_sample(
+                            zid, zone_heating, zone_temp, zone_target, now=ts
+                        )
+                        if res is not None:
+                            learned_sessions += 1
+
+                # Flush any completed session at end of log
+                if self._finalize_thermal_session(zid) is not None:
+                    learned_sessions += 1
+        except sqlite3.OperationalError as e:
+            logger.debug(f"[Skill:EarlyStart] Skipping history learning: {e}")
+        finally:
+            conn.close()
+
+        return learned_sessions
+
+    def calculate_preheat_info(
+        self,
+        zone_id: int,
+        current_temp: float,
+        next_block_temp: float,
+    ) -> Dict[str, Any]:
+        """Compute required preheat lookahead minutes using learned thermal rate or fixed fallback."""
+        skill = self.get_skill(SKILL_EARLY_START)
+        config = skill["config"] if skill else {}
+        fallback_lookahead = int(config.get("lookahead_minutes", 30))
+        min_deficit = float(config.get("min_temp_deficit", 0.5))
+        global_adaptive = bool(config.get("adaptive_learning", True))
+        buffer_minutes = int(config.get("preheat_buffer_minutes", 5))
+
+        deficit = next_block_temp - current_temp
+        if deficit < min_deficit:
+            return {
+                "should_preheat": False,
+                "lookahead_minutes": 0,
+                "deficit": round(deficit, 2),
+                "mode": "none",
+            }
+
+        profile = self.get_zone_thermal_profile(zone_id)
+        if global_adaptive and profile["adaptive_enabled"] and profile["sample_count"] > 0:
+            rate = max(0.2, float(profile["heating_rate_c_per_hour"]))
+            raw_minutes = math.ceil((deficit / rate) * 60.0) + buffer_minutes
+            max_cap = int(profile.get("max_preheat_minutes", config.get("default_max_preheat", 120)))
+            effective_lookahead = max(10, min(max_cap, raw_minutes))
+            return {
+                "should_preheat": True,
+                "lookahead_minutes": effective_lookahead,
+                "deficit": round(deficit, 2),
+                "heating_rate_c_per_hour": rate,
+                "sample_count": profile["sample_count"],
+                "mode": "adaptive",
+            }
+
+        return {
+            "should_preheat": True,
+            "lookahead_minutes": fallback_lookahead,
+            "deficit": round(deficit, 2),
+            "heating_rate_c_per_hour": profile["heating_rate_c_per_hour"],
+            "sample_count": profile["sample_count"],
+            "mode": "fixed",
+        }
 
     def check_early_start(
         self,
@@ -547,25 +1030,24 @@ class SkillsManager:
     ) -> Optional[float]:
         """
         Check if Early Start should begin preheating ahead of next block.
+        Uses adaptive thermal learning when samples exist, or configured fallback lookahead.
         Returns the preheat target temperature if applicable, or None.
         """
         if not self.is_skill_enabled(SKILL_EARLY_START, zone_id=zone_id):
             return None
 
-        skill = self.get_skill(SKILL_EARLY_START)
-        config = skill["config"] if skill else {}
-        lookahead = int(config.get("lookahead_minutes", 30))
-        min_deficit = float(config.get("min_temp_deficit", 0.5))
+        info = self.calculate_preheat_info(zone_id, current_temp, next_block_temp)
+        if not info["should_preheat"]:
+            return None
 
-        # Only preheat if within lookahead window and next block is warmer
+        lookahead = info["lookahead_minutes"]
         if 0 < minutes_until_block <= lookahead:
-            deficit = next_block_temp - current_temp
-            if deficit >= min_deficit:
-                logger.info(
-                    f"[Skill:EarlyStart] Preheating zone {zone_id} to {next_block_temp}°C "
-                    f"({minutes_until_block}m ahead, deficit: {deficit:.1f}°C)"
-                )
-                return next_block_temp
+            logger.info(
+                f"[Skill:EarlyStart] Preheating zone {zone_id} to {next_block_temp}°C "
+                f"({minutes_until_block}m ahead <= {lookahead}m [{info['mode']}], "
+                f"deficit: {info['deficit']:.1f}°C, rate: {info['heating_rate_c_per_hour']:.2f}°C/h)"
+            )
+            return next_block_temp
 
         return None
 

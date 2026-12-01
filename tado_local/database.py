@@ -199,6 +199,17 @@ CREATE TABLE IF NOT EXISTS zone_skills_config (
     PRIMARY KEY (zone_id, skill_id),
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS zone_thermal_profiles (
+    zone_id INTEGER PRIMARY KEY,
+    heating_rate_c_per_hour REAL NOT NULL DEFAULT 1.5,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    last_learned_rate REAL,
+    max_preheat_minutes INTEGER NOT NULL DEFAULT 120,
+    adaptive_enabled BOOLEAN NOT NULL DEFAULT 1,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
 """
 
 
@@ -214,7 +225,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 5
+    SUPPORTED_SCHEMA_VERSION = 6
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -327,6 +338,21 @@ def ensure_schema_and_migrate(db_path: str):
             _apply_script_tolerant(conn, SKILLS_SCHEMA)
             conn.execute("PRAGMA user_version = 5")
             current_version = 5
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 6: adaptive early start thermal learning profiles
+    if current_version < 6:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _apply_script_tolerant(conn, SKILLS_SCHEMA)
+            conn.execute("PRAGMA user_version = 6")
+            current_version = 6
             conn.commit()
         except Exception:
             try:
