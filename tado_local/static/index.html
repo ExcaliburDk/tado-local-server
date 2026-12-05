@@ -2947,6 +2947,19 @@
                     ? `<span class="pill-badge">💧 ${humidity}%</span>` 
                     : '';
 
+                const estValve = state.estimated_valve_position;
+                const cloudValve = state.cloud_valve_position;
+                let valveBadge = '';
+                if (estValve !== null && estValve !== undefined && (zone.zone_type || 'HEATING') === 'HEATING') {
+                    const cloudHint = (cloudValve !== null && cloudValve !== undefined)
+                        ? ` · Cloud ${cloudValve}%`
+                        : '';
+                    const cloudTitle = (cloudValve !== null && cloudValve !== undefined)
+                        ? `Est. local valve opening: ${estValve}% (Cloud sync: ${cloudValve}%)`
+                        : `Est. local valve opening: ${estValve}%`;
+                    valveBadge = `<span class="pill-badge" title="${cloudTitle}">🔧 ${estValve}%${cloudHint}</span>`;
+                }
+
                 const dewPoint = calculateDewPoint(temp, humidity);
                 const comfort = getComfortLevel(temp, humidity, dewPoint);
                 const comfortBadge = (dewPoint !== null) 
@@ -2986,6 +2999,7 @@
                         </div>
                         <div class="zone-pills-row">
                             ${statusBadge}
+                            ${valveBadge}
                             ${scheduleBadge}
                             ${windowAlertBadge}
                             ${valveFlushBadge}
@@ -3046,6 +3060,9 @@
                         const model = d.model || 'VA02';
                         const fw = d.firmware_version ? ` · v${d.firmware_version}` : '';
                         const isLeader = d.is_zone_leader ? ' · (Leader)' : '';
+                        const devValve = d.state && d.state.estimated_valve_position !== null && d.state.estimated_valve_position !== undefined
+                            ? `<span class="pill-badge" title="Estimated local valve opening">🔧 ${d.state.estimated_valve_position}%</span>`
+                            : '';
                         return `
                             <div class="device-row">
                                 <div class="device-meta">
@@ -3053,6 +3070,7 @@
                                     <span class="device-sub">${model}${fw}${isLeader}</span>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 8px;">
+                                    ${devValve}
                                     ${isLow ? '<span class="pill-badge pill-badge-battery">🪫 Low</span>' : '<span class="pill-badge">🔋 OK</span>'}
                                     <button class="btn-card-blink" onclick="identifyDevice(${d.device_id}, this)" title="Blink display on this thermostat">✨ Blink</button>
                                 </div>

@@ -32,12 +32,14 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     conn = sqlite3.connect(db_file)
     cur = conn.execute("PRAGMA user_version")
     ver = cur.fetchone()[0]
-    assert ver == 7
+    assert ver == 8
 
-    # Check uuid column exists and populated
+    # Check uuid and cloud_valve_position columns exist and populated
     cur = conn.execute("PRAGMA table_info(zones)")
     cols = [r[1] for r in cur.fetchall()]
     assert 'uuid' in cols
+    assert 'cloud_valve_position' in cols
+    assert 'cloud_valve_updated_at' in cols
 
     cur = conn.execute("SELECT zone_id, uuid FROM zones ORDER BY zone_id")
     rows = cur.fetchall()

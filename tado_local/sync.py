@@ -16,6 +16,7 @@
 
 """Synchronize Tado Cloud API data to local database."""
 
+import datetime
 import logging
 import sqlite3
 from typing import Dict, List, Any
@@ -321,6 +322,28 @@ class TadoCloudSync:
 
                 if not settings or settings.get('type') == 'HOT_WATER':
                     continue
+
+                # Sync Cloud heatingPower percentage (real valve opening %)
+                activity_points = zone_state.get('activityDataPoints', {}) or {}
+                heating_power = activity_points.get('heatingPower', {})
+                cloud_pct = heating_power.get('percentage') if isinstance(heating_power, dict) else None
+                if cloud_pct is not None:
+                    try:
+                        pct_val = max(0, min(100, int(round(float(cloud_pct)))))
+                        now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        cursor.execute(
+                            "UPDATE zones SET cloud_valve_position = ?, cloud_valve_updated_at = ? WHERE tado_zone_id = ?",
+                            (pct_val, now_ts, str(zone_id)),
+                        )
+                        sm = getattr(tado_api, 'state_manager', None)
+                        zcache = getattr(sm, 'zone_cache', None) if sm else None
+                        if isinstance(zcache, dict):
+                            for zinfo in zcache.values():
+                                if isinstance(zinfo, dict) and str(zinfo.get('tado_zone_id')) == str(zone_id):
+                                    zinfo['cloud_valve_position'] = pct_val
+                                    zinfo['cloud_valve_updated_at'] = now_ts
+                    except Exception as vp_err:
+                        logger.debug(f"Could not sync cloud heatingPower for zone {zone_id}: {vp_err}")
 
                 sensor_data = zone_state.get('sensorDataPoints', {})
                 humidity = sensor_data.get('humidity', {}).get('percentage')

@@ -126,14 +126,16 @@ class DeviceStateManager:
                    d.serial_number as leader_serial, d.device_type as leader_type,
                    z.tado_zone_id,
                    d.is_circuit_driver, z.uuid,
-                   z.window_open_time, z.window_rest_time, z.zone_type
+                   z.window_open_time, z.window_rest_time, z.zone_type,
+                   z.cloud_valve_position, z.cloud_valve_updated_at
             FROM zones z
             LEFT JOIN devices d ON z.leader_device_id = d.device_id
             ORDER BY z.order_id, z.name
         """)
 
         for zone_id, name, leader_device_id, order_id, leader_serial, leader_type, tado_zone_id, is_circuit_driver, \
-                uuid_val, window_open_time, window_rest_time, zone_type in cursor.fetchall():
+                uuid_val, window_open_time, window_rest_time, zone_type, \
+                cloud_valve_position, cloud_valve_updated_at in cursor.fetchall():
             self.zone_cache[zone_id] = {
                 'zone_id': zone_id,
                 'name': name,
@@ -146,11 +148,37 @@ class DeviceStateManager:
                 'is_circuit_driver': bool(is_circuit_driver),
                 'uuid': uuid_val,
                 'window_open_time': window_open_time,
-                'window_rest_time': window_rest_time
+                'window_rest_time': window_rest_time,
+                'cloud_valve_position': cloud_valve_position,
+                'cloud_valve_updated_at': cloud_valve_updated_at,
             }
 
         conn.close()
         logger.info(f"Loaded {len(self.zone_cache)} zones from cache")
+
+    @staticmethod
+    def estimate_valve_position(
+        cur_heating: Optional[int],
+        current_temp: Optional[float],
+        target_temp: Optional[float],
+        real_valve_position: Optional[int] = None,
+        is_flushing: bool = False,
+    ) -> int:
+        """
+        Return valve opening percentage (0-100).
+        Uses real HomeKit valve_position if present, otherwise estimates locally
+        from active heating state and temperature deficit (0% closed -> 100% open).
+        """
+        if real_valve_position is not None:
+            return max(0, min(100, int(real_valve_position)))
+        if is_flushing:
+            return 100
+        if cur_heating != 1:
+            return 0
+        if current_temp is None or target_temp is None:
+            return 100
+        deficit = max(0.0, float(target_temp) - float(current_temp))
+        return min(100, max(20, int(round(20.0 + (deficit / 2.0) * 80.0))))
 
     def _load_latest_state_from_db(self):
         """Load the most recent state for each device from the database to avoid duplicate saves on startup."""

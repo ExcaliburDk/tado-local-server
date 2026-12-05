@@ -312,3 +312,19 @@ class TestSkillsManager:
         after = mgr.get_zone_valve_status(1, now=now_dt)
         assert after["exercise_count"] == 1
         assert after["needs_exercise"] is False
+
+    def test_estimate_valve_position(self):
+        from tado_local.state import DeviceStateManager
+
+        # Closed / not heating
+        assert DeviceStateManager.estimate_valve_position(0, 20.0, 21.0) == 0
+        # Flushing forces 100%
+        assert DeviceStateManager.estimate_valve_position(0, 22.0, 20.0, is_flushing=True) == 100
+        # Real HomeKit valve_position overrides estimate
+        assert DeviceStateManager.estimate_valve_position(1, 20.0, 21.0, real_valve_position=42) == 42
+        # Maintaining at target while heating active -> 20%
+        assert DeviceStateManager.estimate_valve_position(1, 21.0, 21.0) == 20
+        # 1.0°C deficit -> 60%
+        assert DeviceStateManager.estimate_valve_position(1, 20.0, 21.0) == 60
+        # >= 2.0°C deficit -> 100%
+        assert DeviceStateManager.estimate_valve_position(1, 18.5, 21.0) == 100

@@ -153,6 +153,35 @@ class EarlyStartZoneConfigRequest(BaseModel):
     heating_rate_c_per_hour: Optional[float] = Field(default=None, ge=0.2, le=10.0)
 
 
+def _build_valve_fields(tado_api, zone_id: Optional[int], cur_heating: Optional[int], current_temp: Optional[float], target_temp: Optional[float], real_valve_position: Optional[int] = None) -> Dict[str, Any]:
+    """Compute local estimated valve opening (%) and attach cached Cloud heatingPower (%)."""
+    skills = getattr(tado_api, 'skills_manager', None)
+    is_flushing = bool(
+        skills and zone_id is not None and isinstance(getattr(skills, 'valve_exercise_active', None), dict)
+        and zone_id in skills.valve_exercise_active
+    )
+    sm = getattr(tado_api, 'state_manager', None)
+    estimator = getattr(sm, 'estimate_valve_position', None)
+    if callable(estimator):
+        est_pct = estimator(
+            cur_heating,
+            current_temp,
+            target_temp,
+            real_valve_position=real_valve_position,
+            is_flushing=is_flushing,
+        )
+    else:
+        est_pct = 100 if (is_flushing or cur_heating == 1) else 0
+
+    zcache = getattr(sm, 'zone_cache', None) if sm else None
+    zinfo = zcache.get(zone_id, {}) if (zone_id and isinstance(zcache, dict)) else {}
+    return {
+        'estimated_valve_position': est_pct,
+        'cloud_valve_position': zinfo.get('cloud_valve_position'),
+        'cloud_valve_updated_at': zinfo.get('cloud_valve_updated_at'),
+    }
+
+
 def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=None):
     """Register all API routes.
 
@@ -426,6 +455,14 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                             'mode': state.get('target_heating_cooling_state', 0),
                             'cur_heating': state.get('current_heating_cooling_state'),
                             'valve_position': state.get('valve_position'),
+                            **_build_valve_fields(
+                                tado_api,
+                                device_info.get('zone_id'),
+                                state.get('current_heating_cooling_state'),
+                                cur_temp_c,
+                                target_temp_c,
+                                state.get('valve_position'),
+                            ),
                             'battery_low': battery_low,
                             'min_temp': MIN_TARGET_TEMPERATURE,
                             'max_temp': MAX_TARGET_TEMPERATURE,
@@ -497,6 +534,14 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'mode': state.get('target_heating_cooling_state', 0),
                 'cur_heating': state.get('current_heating_cooling_state'),
                 'valve_position': state.get('valve_position'),
+                **_build_valve_fields(
+                    tado_api,
+                    device_info.get('zone_id'),
+                    state.get('current_heating_cooling_state'),
+                    cur_temp_c,
+                    target_temp_c,
+                    state.get('valve_position'),
+                ),
                 'battery_low': battery_low,
                 'min_temp': MIN_TARGET_TEMPERATURE,
                 'max_temp': MAX_TARGET_TEMPERATURE,
@@ -664,6 +709,14 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     'mode': mode,
                     'cur_heating': cur_heating,
                     'window_open': window_open,
+                    **_build_valve_fields(
+                        tado_api,
+                        zone_id,
+                        cur_heating,
+                        current_temp,
+                        target_temp,
+                        zone_state.get('valve_position'),
+                    ),
                 }
             else:
                 state_summary = {
@@ -675,6 +728,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     'mode': 0,
                     'cur_heating': 0,
                     'window_open': None,
+                    'estimated_valve_position': 0,
+                    'cloud_valve_position': zone_info.get('cloud_valve_position'),
+                    'cloud_valve_updated_at': zone_info.get('cloud_valve_updated_at'),
                 }
 
             zones.append({
@@ -1031,7 +1087,15 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'target_temp_f': target_temp_f,
                 'mode': mode,
                 'cur_heating': cur_heating,
-                'window_open': window_open
+                'window_open': window_open,
+                **_build_valve_fields(
+                    tado_api,
+                    zone_id,
+                    cur_heating,
+                    current_temp,
+                    target_temp,
+                    zone_state.get('valve_position'),
+                ),
             }
         else:
             state_summary = {
@@ -1043,6 +1107,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'mode': 0,
                 'cur_heating': 0,
                 'window_open': None,
+                'estimated_valve_position': 0,
+                'cloud_valve_position': zone_info.get('cloud_valve_position'),
+                'cloud_valve_updated_at': zone_info.get('cloud_valve_updated_at'),
             }
 
         is_sched_enabled = False
@@ -1918,6 +1985,14 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     'mode': state.get('target_heating_cooling_state', 0),
                     'cur_heating': state.get('current_heating_cooling_state'),
                     'valve_position': state.get('valve_position'),
+                    **_build_valve_fields(
+                        tado_api,
+                        device_info.get('zone_id'),
+                        state.get('current_heating_cooling_state'),
+                        cur_temp_c,
+                        target_temp_c,
+                        state.get('valve_position'),
+                    ),
                     'battery_low': battery_low,
                 }
             }
@@ -1978,6 +2053,14 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'mode': state.get('target_heating_cooling_state', 0),
                 'cur_heating': state.get('current_heating_cooling_state'),
                 'valve_position': state.get('valve_position'),
+                **_build_valve_fields(
+                    tado_api,
+                    device_info.get('zone_id'),
+                    state.get('current_heating_cooling_state'),
+                    cur_temp_c,
+                    target_temp_c,
+                    state.get('valve_position'),
+                ),
                 'battery_low': battery_low,
             }
         }

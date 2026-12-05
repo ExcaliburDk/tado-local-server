@@ -296,6 +296,36 @@ class TestSyncZoneStatesData:
 
         create_task.assert_not_called()
 
+    def test_sync_zone_states_data_updates_cloud_valve_position(self, syncer):
+        conn = sqlite3.connect(syncer.db_path)
+        conn.execute("INSERT INTO zones (tado_zone_id, tado_home_id, name) VALUES (1, 1, 'Living Room')")
+        conn.commit()
+        conn.close()
+
+        zone_states_data = {
+            "zoneStates": {
+                "1": {
+                    "setting": {"type": "HEATING"},
+                    "sensorDataPoints": {},
+                    "activityDataPoints": {"heatingPower": {"percentage": 73.6}},
+                }
+            }
+        }
+
+        tado_api = MagicMock()
+        tado_api.state_manager.zone_cache = {1: {"tado_zone_id": 1}}
+
+        with patch("tado_local.sync.asyncio.create_task") as create_task:
+            assert syncer.sync_zone_states_data(zone_states_data, home_id=1, tado_api=tado_api) is True
+
+        create_task.assert_not_called()
+        conn = sqlite3.connect(syncer.db_path)
+        row = conn.execute("SELECT cloud_valve_position, cloud_valve_updated_at FROM zones WHERE tado_zone_id = 1").fetchone()
+        conn.close()
+        assert row[0] == 74
+        assert row[1] is not None
+        assert tado_api.state_manager.zone_cache[1]["cloud_valve_position"] == 74
+
 
 class TestSyncDeviceList:
     def test_sync_device_list_updates_existing_device(self, syncer):

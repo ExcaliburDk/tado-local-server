@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS zones (
     order_id INTEGER,
     window_open_time INTEGER NOT NULL DEFAULT 30,
     window_rest_time INTEGER NOT NULL DEFAULT 15,
+    cloud_valve_position INTEGER,
+    cloud_valve_updated_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (tado_home_id) REFERENCES tado_homes(tado_home_id) ON DELETE CASCADE,
@@ -234,7 +236,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 7
+    SUPPORTED_SCHEMA_VERSION = 8
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -377,6 +379,28 @@ def ensure_schema_and_migrate(db_path: str):
             _apply_script_tolerant(conn, SKILLS_SCHEMA)
             conn.execute("PRAGMA user_version = 7")
             current_version = 7
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 8: cloud valve opening percentage columns on zones
+    if current_version < 8:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in (
+                "ALTER TABLE zones ADD COLUMN cloud_valve_position INTEGER",
+                "ALTER TABLE zones ADD COLUMN cloud_valve_updated_at TIMESTAMP",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            conn.execute("PRAGMA user_version = 8")
+            current_version = 8
             conn.commit()
         except Exception:
             try:
