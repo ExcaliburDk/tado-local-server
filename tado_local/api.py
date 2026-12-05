@@ -819,7 +819,7 @@ class TadoLocalAPI:
         zone_id = device_info.get('zone_id')
         zinfo = self.state_manager.zone_cache.get(zone_id, {}) if (zone_id and isinstance(getattr(self.state_manager, 'zone_cache', None), dict)) else {}
         is_flushing = bool(hasattr(self, 'skills_manager') and self.skills_manager and zone_id in getattr(self.skills_manager, 'valve_exercise_active', {}))
-        est_valve_pos = self.state_manager.estimate_valve_position(
+        est_valve_pos = DeviceStateManager.estimate_valve_position(
             cur_heating,
             cur_temp_c,
             target_temp_c,
@@ -919,24 +919,25 @@ class TadoLocalAPI:
                         zone_state['mode'] = leader_state['mode']
                         zone_state['cur_heating'] = leader_state['cur_heating']
 
-                    is_flushing = bool(hasattr(self, 'skills_manager') and self.skills_manager and zone_id in getattr(self.skills_manager, 'valve_exercise_active', {}))
-                    zone_state['estimated_valve_position'] = self.state_manager.estimate_valve_position(
-                        zone_state['cur_heating'],
-                        zone_state['cur_temp_c'],
-                        zone_state['target_temp_c'],
-                        real_valve_position=leader_state.get('valve_position'),
-                        is_flushing=is_flushing,
-                    )
-                    zone_state['cloud_valve_position'] = zone_info.get('cloud_valve_position')
-                    zone_state['cloud_valve_updated_at'] = zone_info.get('cloud_valve_updated_at')
-
-                    # Only broadcast if zone state actually changed
+                    # Only broadcast if core zone state actually changed
                     last_zone_state = self.last_zone_states.get(zone_id)
                     if last_zone_state != zone_state:
                         self.last_zone_states[zone_id] = zone_state.copy()
 
+                        is_flushing = bool(hasattr(self, 'skills_manager') and self.skills_manager and zone_id in getattr(self.skills_manager, 'valve_exercise_active', {}))
+                        broadcast_state = zone_state.copy()
+                        broadcast_state['estimated_valve_position'] = DeviceStateManager.estimate_valve_position(
+                            zone_state['cur_heating'],
+                            zone_state['cur_temp_c'],
+                            zone_state['target_temp_c'],
+                            real_valve_position=leader_state.get('valve_position'),
+                            is_flushing=is_flushing,
+                        )
+                        broadcast_state['cloud_valve_position'] = zone_info.get('cloud_valve_position')
+                        broadcast_state['cloud_valve_updated_at'] = zone_info.get('cloud_valve_updated_at')
+
                         # Broadcast zone state change
-                        zone_event = {'type': 'zone', 'zone_id': zone_id, 'zone_name': zone_name, 'state': zone_state, 'timestamp': time.time()}
+                        zone_event = {'type': 'zone', 'zone_id': zone_id, 'zone_name': zone_name, 'state': broadcast_state, 'timestamp': time.time()}
                         await self.broadcast_event(zone_event)
 
         except Exception as e:
