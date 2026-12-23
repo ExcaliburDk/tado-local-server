@@ -1891,6 +1891,88 @@
             justify-content: space-between;
             align-items: center;
         }
+
+        /* Cloud Sync & Budget Modal */
+        .cloud-sync-meta {
+            font-size: 11.5px;
+            color: var(--text-secondary);
+            margin-left: 4px;
+            cursor: pointer;
+        }
+        .cloud-stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+            gap: 10px;
+            margin: 14px 0;
+        }
+        .cloud-stat-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-light);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }
+        .cloud-stat-label {
+            font-size: 11px;
+            color: var(--text-secondary);
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+        .cloud-stat-value {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin-top: 2px;
+        }
+        .cloud-stat-sub {
+            font-size: 11px;
+            color: var(--text-muted);
+            margin-top: 2px;
+        }
+        .cloud-presets-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin: 8px 0 12px 0;
+        }
+        .cloud-preset-btn {
+            padding: 5px 10px;
+            border-radius: 9999px;
+            border: 1px solid var(--border-color);
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.15s;
+        }
+        .cloud-preset-btn:hover,
+        .cloud-preset-btn.active {
+            border-color: var(--accent);
+            background: var(--bg-accent-subtle);
+            color: var(--accent);
+        }
+        .cloud-budget-box {
+            border-radius: 10px;
+            padding: 12px 14px;
+            margin-top: 12px;
+            border: 1px solid var(--border-light);
+            background: var(--bg-primary);
+            font-size: 12.5px;
+            line-height: 1.5;
+        }
+        .cloud-budget-box.status-safe {
+            border-left: 4px solid #22c55e;
+        }
+        .cloud-budget-box.status-warning {
+            border-left: 4px solid #f59e0b;
+        }
+        .cloud-budget-box.status-exceeds_limit {
+            border-left: 4px solid #ef4444;
+        }
+        .cloud-budget-box.status-paused {
+            border-left: 4px solid #94a3b8;
+        }
     </style>
     <svg aria-hidden="true" style="display:none;" id="svgdefs" version="2" xmlns="http://www.w3.org/2000/svg">
         <defs>
@@ -2075,12 +2157,14 @@
             </div>
             <div class="status-item">
                 Cloud: <span class="status-value" id="cloud-status">-</span>
+                <span class="cloud-sync-meta" id="cloud-sync-meta" onclick="openCloudSyncModal()" title="Click to configure Cloud sync interval and API budget"></span>
             </div>
             <div class="status-item">
                 Last update: <span class="status-value" id="last-update">-</span>
             </div>
             <div class="status-item status-actions">
                 <button class="btn btn-secondary" id="refresh-homekit" title="Fetch current data from the local HomeKit bridge">Refresh HomeKit</button>
+                <button class="btn btn-secondary" id="cloud-sync-btn" onclick="openCloudSyncModal()" title="Configure Tado Cloud polling frequency and daily API limit budget">☁️ Cloud Sync</button>
                 <button class="btn btn-secondary" id="refresh-cloud" title="Fetch battery and device status from Tado Cloud. This uses a cloud API call">Refresh batteries</button>
                 <button class="btn btn-secondary" id="refresh-zones" title="Reload the zones already held by TadoLocal">Reload zones</button>
             </div>
@@ -2121,6 +2205,108 @@
 
             <div class="skills-list" id="skills-list" style="margin-top:16px;">
                 <div class="loading">Loading skills...</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cloud Sync & Budget Modal -->
+    <div class="modal" id="cloud-sync-modal" style="display: none;">
+        <div class="modal-content skills-modal-content">
+            <div class="modal-header">
+                <div class="modal-header-top">
+                    <div class="modal-title-wrap">
+                        <h2 class="modal-title">☁️ Tado Cloud Sync &amp; API Budget</h2>
+                        <span id="cloud-budget-status-pill" class="pill-badge">-</span>
+                    </div>
+                    <div class="modal-header-actions">
+                        <button class="modal-close-btn" onclick="closeCloudSyncModal()" title="Close dialog">✕</button>
+                    </div>
+                </div>
+                <div class="skills-subtitle">Configure how often the server queries Tado Cloud and inspect safe daily sync capacity for your connected equipment.</div>
+            </div>
+
+            <div class="cloud-stats-grid" id="cloud-stats-grid">
+                <div class="cloud-stat-card">
+                    <div class="cloud-stat-label">Daily Tado Quota</div>
+                    <div class="cloud-stat-value" id="cs-daily-quota">-</div>
+                    <div class="cloud-stat-sub" id="cs-quota-source">-</div>
+                </div>
+                <div class="cloud-stat-card">
+                    <div class="cloud-stat-label">Remaining Today</div>
+                    <div class="cloud-stat-value" id="cs-remaining">-</div>
+                    <div class="cloud-stat-sub" id="cs-resets-at">-</div>
+                </div>
+                <div class="cloud-stat-card">
+                    <div class="cloud-stat-label">Connected Gear</div>
+                    <div class="cloud-stat-value" id="cs-equipment">-</div>
+                    <div class="cloud-stat-sub" id="cs-equipment-sub">-</div>
+                </div>
+                <div class="cloud-stat-card">
+                    <div class="cloud-stat-label">Safe Max Syncs / Day</div>
+                    <div class="cloud-stat-value" id="cs-max-safe">-</div>
+                    <div class="cloud-stat-sub" id="cs-max-raw">-</div>
+                </div>
+            </div>
+
+            <div class="skill-card" style="margin-bottom: 12px;">
+                <div class="skill-card-header">
+                    <div class="skill-card-title-wrap">
+                        <span class="skill-icon">🔄</span>
+                        <div>
+                            <div class="skill-name">Automatic Background Cloud Sync</div>
+                            <div class="skill-desc" style="margin-top:2px;">Fetches valve opening % &amp; humidity (<code>zoneStates</code>) and optionally battery/online status (<code>deviceList</code>).</div>
+                        </div>
+                    </div>
+                    <label class="switch-toggle-label">
+                        <input type="checkbox" id="cs-auto-enabled" class="switch-checkbox" checked onchange="recalculateCloudBudgetPreview()">
+                        <span class="switch-slider"></span>
+                    </label>
+                </div>
+
+                <div class="skill-config-body">
+                    <div>
+                        <div style="font-size:12px; font-weight:600; color:var(--text-secondary);">Quick interval presets</div>
+                        <div class="cloud-presets-bar" id="cloud-presets-bar">
+                            <button type="button" class="cloud-preset-btn" data-min="15" onclick="setCloudIntervalPreset(15)">15 min</button>
+                            <button type="button" class="cloud-preset-btn" data-min="30" onclick="setCloudIntervalPreset(30)">30 min</button>
+                            <button type="button" class="cloud-preset-btn" data-min="60" onclick="setCloudIntervalPreset(60)">1 hour</button>
+                            <button type="button" class="cloud-preset-btn" data-min="120" onclick="setCloudIntervalPreset(120)">2 hours</button>
+                            <button type="button" class="cloud-preset-btn" data-min="240" onclick="setCloudIntervalPreset(240)">4 hours (Default)</button>
+                            <button type="button" class="cloud-preset-btn" data-min="360" onclick="setCloudIntervalPreset(360)">6 hours</button>
+                            <button type="button" class="cloud-preset-btn" data-min="720" onclick="setCloudIntervalPreset(720)">12 hours</button>
+                        </div>
+                    </div>
+
+                    <div class="skill-config-row">
+                        <label for="cs-dynamic-minutes">Dynamic sync interval (minutes, 5–1440)</label>
+                        <input type="number" id="cs-dynamic-minutes" class="skill-config-input" min="5" max="1440" value="240" oninput="recalculateCloudBudgetPreview()">
+                    </div>
+
+                    <div class="skill-config-row">
+                        <label for="cs-static-hours">Home &amp; zone config sync interval (hours, 1–168)</label>
+                        <input type="number" id="cs-static-hours" class="skill-config-input" min="1" max="168" value="24" oninput="recalculateCloudBudgetPreview()">
+                    </div>
+
+                    <div class="skill-config-row">
+                        <label for="cs-sync-devices">Include <code>deviceList</code> on every dynamic sync (2 calls/sync instead of 1)</label>
+                        <input type="checkbox" id="cs-sync-devices" checked onchange="recalculateCloudBudgetPreview()">
+                    </div>
+
+                    <div class="skill-config-row">
+                        <label for="cs-reserve">Reserved calls/day for Tado App &amp; manual actions <span style="color:var(--text-muted); font-size:11.5px;">(empty = auto from gear)</span></label>
+                        <input type="number" id="cs-reserve" class="skill-config-input" min="0" max="50000" placeholder="Auto" oninput="recalculateCloudBudgetPreview()">
+                    </div>
+                </div>
+
+                <div class="cloud-budget-box status-safe" id="cloud-budget-box">
+                    Loading calculation...
+                </div>
+            </div>
+
+            <div class="action-buttons">
+                <button class="btn btn-secondary" type="button" id="cs-sync-now-btn" onclick="triggerCloudSyncNow()">🔄 Sync Now</button>
+                <button class="btn btn-secondary" type="button" onclick="closeCloudSyncModal()">Cancel</button>
+                <button class="btn btn-primary" type="button" id="cs-save-btn" onclick="saveCloudSyncSettings()">Save Settings</button>
             </div>
         </div>
     </div>
@@ -2796,6 +2982,7 @@
                 
                 // Update cloud status
                 const cloudStatusEl = document.getElementById('cloud-status');
+                const cloudMetaEl = document.getElementById('cloud-sync-meta');
                 cloudStatusEl.className = 'status-value';
                 if (data.cloud_api) {
                     if (data.cloud_api.authenticated) {
@@ -2812,9 +2999,29 @@
                         cloudStatusEl.textContent = 'Disabled';
                         cloudStatusEl.classList.add('cloud-disabled');
                     }
+
+                    if (cloudMetaEl) {
+                        const parts = [];
+                        const ss = data.cloud_api.sync_settings;
+                        if (ss) {
+                            if (!ss.auto_sync_enabled) {
+                                parts.push('Paused');
+                            } else if (ss.dynamic_interval_minutes >= 60 && ss.dynamic_interval_minutes % 60 === 0) {
+                                parts.push(`${ss.dynamic_interval_minutes / 60}h sync`);
+                            } else {
+                                parts.push(`${ss.dynamic_interval_minutes}m sync`);
+                            }
+                        }
+                        const rl = data.cloud_api.rate_limit;
+                        if (rl && rl.granted_calls && rl.remaining_calls !== null && rl.remaining_calls !== undefined) {
+                            parts.push(`${rl.remaining_calls}/${rl.granted_calls} calls left`);
+                        }
+                        cloudMetaEl.textContent = parts.length ? `· ${parts.join(' · ')}` : '';
+                    }
                 } else {
                     cloudStatusEl.textContent = 'Unavailable';
                     cloudStatusEl.classList.add('cloud-disabled');
+                    if (cloudMetaEl) cloudMetaEl.textContent = '';
                 }
 
                 // Detect cloud authentication change
@@ -3522,8 +3729,16 @@
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
                 const modal = document.getElementById('modal');
-                if (modal.style.display === 'flex') {
+                if (modal && modal.classList.contains('active')) {
                     closeModal();
+                }
+                const skillsModal = document.getElementById('skills-modal');
+                if (skillsModal && skillsModal.style.display === 'flex') {
+                    closeSkillsModal();
+                }
+                const cloudSyncModal = document.getElementById('cloud-sync-modal');
+                if (cloudSyncModal && cloudSyncModal.style.display === 'flex') {
+                    closeCloudSyncModal();
                 }
             }
         });
@@ -3954,6 +4169,183 @@
         document.getElementById('skills-modal').addEventListener('click', (e) => {
             if (e.target.id === 'skills-modal') closeSkillsModal();
         });
+
+        let latestCloudBudgetData = null;
+
+        async function openCloudSyncModal() {
+            const modal = document.getElementById('cloud-sync-modal');
+            modal.style.display = 'flex';
+            await loadCloudSyncSettings();
+        }
+
+        function closeCloudSyncModal() {
+            document.getElementById('cloud-sync-modal').style.display = 'none';
+        }
+
+        document.getElementById('cloud-sync-modal').addEventListener('click', (e) => {
+            if (e.target.id === 'cloud-sync-modal') closeCloudSyncModal();
+        });
+
+        async function loadCloudSyncSettings() {
+            try {
+                const res = await fetch('/api/cloud/sync');
+                if (!res.ok) throw new Error('Could not load Cloud sync settings');
+                const data = await res.json();
+                latestCloudBudgetData = data;
+
+                const s = data.settings || {};
+                document.getElementById('cs-auto-enabled').checked = s.auto_sync_enabled !== false;
+                document.getElementById('cs-dynamic-minutes').value = s.dynamic_interval_minutes || 240;
+                document.getElementById('cs-static-hours').value = s.static_interval_hours || 24;
+                document.getElementById('cs-sync-devices').checked = s.sync_devices_on_dynamic !== false;
+                document.getElementById('cs-reserve').value = (s.calls_reserve !== null && s.calls_reserve !== undefined) ? s.calls_reserve : '';
+
+                const q = data.quota || {};
+                const eq = data.equipment || {};
+                document.getElementById('cs-daily-quota').textContent = `${q.daily_quota || 100} / day`;
+                document.getElementById('cs-quota-source').textContent = q.quota_source === 'tado_api' ? 'Live from Tado API' : 'Fallback estimate';
+                document.getElementById('cs-remaining').textContent = (q.remaining_calls !== null && q.remaining_calls !== undefined) ? `${q.remaining_calls}` : 'Unknown';
+                document.getElementById('cs-resets-at').textContent = q.resets_at ? `Resets ${new Date(q.resets_at).toLocaleTimeString()}` : 'Period: 24h';
+                document.getElementById('cs-equipment').textContent = `${eq.zone_count || 0} zones · ${eq.device_count || 0} devices`;
+                document.getElementById('cs-equipment-sub').textContent = `${eq.cloud_zones_count || 0} on Tado · ${eq.local_zones_count || 0} on Local · ${eq.thermostat_count || 0} thermostats`;
+
+                recalculateCloudBudgetPreview();
+            } catch (err) {
+                document.getElementById('cloud-budget-box').textContent = 'Failed loading Cloud sync settings: ' + err.message;
+            }
+        }
+
+        function setCloudIntervalPreset(minutes) {
+            document.getElementById('cs-dynamic-minutes').value = minutes;
+            recalculateCloudBudgetPreview();
+        }
+
+        function recalculateCloudBudgetPreview() {
+            const data = latestCloudBudgetData;
+            if (!data) return;
+
+            const autoEnabled = document.getElementById('cs-auto-enabled').checked;
+            const dynMin = Math.max(5, Math.min(1440, parseInt(document.getElementById('cs-dynamic-minutes').value, 10) || 240));
+            const statHr = Math.max(1, Math.min(168, parseInt(document.getElementById('cs-static-hours').value, 10) || 24));
+            const syncDevices = document.getElementById('cs-sync-devices').checked;
+            const reserveInput = document.getElementById('cs-reserve').value.trim();
+
+            document.querySelectorAll('.cloud-preset-btn').forEach(btn => {
+                btn.classList.toggle('active', parseInt(btn.dataset.min, 10) === dynMin);
+            });
+
+            const q = data.quota || {};
+            const eq = data.equipment || {};
+            const dailyQuota = q.daily_quota || 100;
+            const callsPerDyn = syncDevices ? 2 : 1;
+            const callsPerStat = syncDevices ? 2 : 3;
+            const staticCallsPerDay = Math.round((callsPerStat * (24 / statHr)) * 100) / 100;
+
+            const cloudReserve = (eq.cloud_zones_count || 0) * 2;
+            const devReserve = (eq.device_count || 0);
+            const safetyBuffer = Math.max(5, Math.round(dailyQuota * 0.10));
+            const autoReserve = cloudReserve + devReserve + safetyBuffer;
+            const effectiveReserve = reserveInput !== '' ? Math.max(0, parseInt(reserveInput, 10) || 0) : autoReserve;
+
+            const availRaw = Math.max(0, dailyQuota - staticCallsPerDay);
+            const availSafe = Math.max(0, dailyQuota - staticCallsPerDay - effectiveReserve);
+            const maxSyncsRaw = Math.floor(availRaw / callsPerDyn);
+            const maxSyncsSafe = Math.floor(availSafe / callsPerDyn);
+
+            const minSafeInterval = maxSyncsSafe > 0 ? Math.max(5, Math.ceil(1440 / maxSyncsSafe)) : null;
+            const minRawInterval = maxSyncsRaw > 0 ? Math.max(5, Math.ceil(1440 / maxSyncsRaw)) : null;
+
+            const plannedSyncs = autoEnabled ? Math.round((1440 / dynMin) * 10) / 10 : 0;
+            const plannedDynCalls = Math.round(plannedSyncs * callsPerDyn * 10) / 10;
+            const plannedTotal = autoEnabled ? Math.round((plannedDynCalls + staticCallsPerDay) * 10) / 10 : 0;
+            const pctOfQuota = Math.round((plannedTotal / dailyQuota) * 1000) / 10;
+
+            let status = 'safe';
+            let statusLabel = '✅ Safe Budget';
+            if (!autoEnabled) {
+                status = 'paused';
+                statusLabel = '⏸️ Auto-Sync Paused';
+            } else if (plannedTotal > dailyQuota) {
+                status = 'exceeds_limit';
+                statusLabel = '🚫 Exceeds Tado Limit';
+            } else if (plannedTotal > (dailyQuota - effectiveReserve)) {
+                status = 'warning';
+                statusLabel = '⚠️ Uses Safety Reserve';
+            }
+
+            document.getElementById('cs-max-safe').textContent = `${maxSyncsSafe} / day`;
+            document.getElementById('cs-max-raw').textContent = minSafeInterval
+                ? `Min safe: every ${minSafeInterval}m (hard max: ${maxSyncsRaw}/day · ${minRawInterval}m)`
+                : `Hard max: ${maxSyncsRaw}/day`;
+
+            const pill = document.getElementById('cloud-budget-status-pill');
+            pill.textContent = statusLabel;
+            pill.className = 'pill-badge ' + (status === 'safe' ? 'pill-badge-source-local' : status === 'warning' ? 'pill-badge-source-tado' : status === 'exceeds_limit' ? 'pill-badge-battery' : '');
+
+            const box = document.getElementById('cloud-budget-box');
+            box.className = `cloud-budget-box status-${status}`;
+            box.innerHTML = `
+                <div><strong>Daily Calculation (${statusLabel}):</strong></div>
+                <div>• Planned usage: <strong>${plannedTotal} / ${dailyQuota} calls/day</strong> (${pctOfQuota}% of quota) — ${plannedSyncs} dynamic syncs/day × ${callsPerDyn} call(s) + ${staticCallsPerDay} static config calls/day.</div>
+                <div>• Equipment &amp; app reserve: <strong>${effectiveReserve} calls/day</strong> ${reserveInput !== '' ? '(custom)' : `(auto: ${eq.cloud_zones_count || 0} Tado zones × 2 = ${cloudReserve}, ${eq.device_count || 0} devices = ${devReserve}, 10% safety = ${safetyBuffer})`}.</div>
+                <div>• Safe capacity: up to <strong>${maxSyncsSafe} syncs/day</strong> (every <strong>${minSafeInterval || '—'} min</strong>) without touching reserve; hard limit is <strong>${maxSyncsRaw} syncs/day</strong>.</div>
+            `;
+        }
+
+        async function saveCloudSyncSettings() {
+            const btn = document.getElementById('cs-save-btn');
+            const prev = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Saving...';
+
+            const reserveStr = document.getElementById('cs-reserve').value.trim();
+            const payload = {
+                auto_sync_enabled: document.getElementById('cs-auto-enabled').checked,
+                dynamic_interval_minutes: parseInt(document.getElementById('cs-dynamic-minutes').value, 10) || 240,
+                static_interval_hours: parseInt(document.getElementById('cs-static-hours').value, 10) || 24,
+                sync_devices_on_dynamic: document.getElementById('cs-sync-devices').checked,
+                clear_calls_reserve: reserveStr === '',
+                calls_reserve: reserveStr !== '' ? parseInt(reserveStr, 10) : null,
+            };
+
+            try {
+                const res = await fetch('/api/cloud/sync', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.detail || 'Could not save Cloud sync settings');
+                }
+                latestCloudBudgetData = await res.json();
+                recalculateCloudBudgetPreview();
+                await loadStatus();
+                btn.textContent = '✓ Saved!';
+                setTimeout(() => {
+                    btn.disabled = false;
+                    btn.textContent = prev;
+                }, 1200);
+            } catch (err) {
+                btn.disabled = false;
+                btn.textContent = prev;
+                showError('Failed saving Cloud sync settings: ' + err.message);
+            }
+        }
+
+        async function triggerCloudSyncNow() {
+            const btn = document.getElementById('cs-sync-now-btn');
+            const prev = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Syncing...';
+            try {
+                await runRefresh('/refresh/cloud?battery_only=true', 'refresh-cloud', 'Cloud data synced');
+                await loadCloudSyncSettings();
+            } finally {
+                btn.disabled = false;
+                btn.textContent = prev;
+            }
+        }
 
         async function loadSkillsData() {
             const listEl = document.getElementById('skills-list');

@@ -159,6 +159,16 @@ CREATE TABLE IF NOT EXISTS tado_cloud_cache (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cloud_cache_expiry ON tado_cloud_cache(home_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS tado_cloud_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    auto_sync_enabled BOOLEAN NOT NULL DEFAULT 1,
+    dynamic_interval_minutes INTEGER NOT NULL DEFAULT 240,
+    static_interval_hours INTEGER NOT NULL DEFAULT 24,
+    sync_devices_on_dynamic BOOLEAN NOT NULL DEFAULT 1,
+    calls_reserve INTEGER,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 SCHEDULE_SCHEMA = """

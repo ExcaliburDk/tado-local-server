@@ -69,6 +69,7 @@ Benefits:
 
 import asyncio
 import logging
+import math
 import time
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timedelta
@@ -204,6 +205,14 @@ class TadoCloudAPI:
     # User-Agent for API identification and communication channel
     USER_AGENT = f"TadoLocal/{__version__} (+https://github.com/ampscm/TadoLocal)"
 
+    DEFAULT_DYNAMIC_INTERVAL_MINUTES = 240
+    DEFAULT_STATIC_INTERVAL_HOURS = 24
+    MIN_DYNAMIC_INTERVAL_MINUTES = 5
+    MAX_DYNAMIC_INTERVAL_MINUTES = 1440
+    MIN_STATIC_INTERVAL_HOURS = 1
+    MAX_STATIC_INTERVAL_HOURS = 168
+    FALLBACK_DAILY_QUOTA = 100
+
     def __init__(self, db_path: str, tado_api: TadoLocalAPI, purge_history_days: Optional[int] = None):
         """Initialize Tado Cloud API client.
 
@@ -216,8 +225,17 @@ class TadoCloudAPI:
         self.refresh_token: Optional[str] = None
         self.token_expires_at: Optional[float] = None
         self.home_id: Optional[int] = None
+        self.auto_sync_enabled: bool = True
+        self.dynamic_interval_minutes: int = self.DEFAULT_DYNAMIC_INTERVAL_MINUTES
+        self.static_interval_hours: int = self.DEFAULT_STATIC_INTERVAL_HOURS
+        self.sync_devices_on_dynamic: bool = True
+        self.calls_reserve: Optional[int] = None
+        self.last_dynamic_sync: float = 0.0
+        self.last_static_sync: float = 0.0
+        self._sync_wakeup_event: Optional[asyncio.Event] = None
         self._ensure_schema()
         self._load_tokens()
+        self._load_sync_settings()
         self.purge_history_days = purge_history_days
 
         # Background token refresh task
@@ -572,76 +590,336 @@ class TadoCloudAPI:
 
         return False
 
+    def _load_sync_settings(self):
+        """Load persisted cloud sync configuration from database."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            cursor = conn.execute(
+                """
+                SELECT auto_sync_enabled, dynamic_interval_minutes, static_interval_hours,
+                       sync_devices_on_dynamic, calls_reserve
+                FROM tado_cloud_settings
+                WHERE id = 1
+                """
+            )
+            row = cursor.fetchone()
+            if row:
+                auto_enabled, dyn_min, stat_hr, sync_dev, reserve = row
+                self.auto_sync_enabled = bool(auto_enabled)
+                self.dynamic_interval_minutes = max(
+                    self.MIN_DYNAMIC_INTERVAL_MINUTES,
+                    min(self.MAX_DYNAMIC_INTERVAL_MINUTES, int(dyn_min or self.DEFAULT_DYNAMIC_INTERVAL_MINUTES)),
+                )
+                self.static_interval_hours = max(
+                    self.MIN_STATIC_INTERVAL_HOURS,
+                    min(self.MAX_STATIC_INTERVAL_HOURS, int(stat_hr or self.DEFAULT_STATIC_INTERVAL_HOURS)),
+                )
+                self.sync_devices_on_dynamic = bool(sync_dev)
+                self.calls_reserve = int(reserve) if reserve is not None else None
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+    def get_sync_settings(self) -> Dict[str, Any]:
+        """Return current cloud sync schedule settings."""
+        return {
+            'auto_sync_enabled': self.auto_sync_enabled,
+            'dynamic_interval_minutes': self.dynamic_interval_minutes,
+            'static_interval_hours': self.static_interval_hours,
+            'sync_devices_on_dynamic': self.sync_devices_on_dynamic,
+            'calls_reserve': self.calls_reserve,
+        }
+
+    def update_sync_settings(
+        self,
+        auto_sync_enabled: Optional[bool] = None,
+        dynamic_interval_minutes: Optional[int] = None,
+        static_interval_hours: Optional[int] = None,
+        sync_devices_on_dynamic: Optional[bool] = None,
+        calls_reserve: Optional[int] = None,
+        clear_calls_reserve: bool = False,
+    ) -> Dict[str, Any]:
+        """Update and persist cloud sync interval and budget settings."""
+        if auto_sync_enabled is not None:
+            self.auto_sync_enabled = bool(auto_sync_enabled)
+        if dynamic_interval_minutes is not None:
+            self.dynamic_interval_minutes = max(
+                self.MIN_DYNAMIC_INTERVAL_MINUTES,
+                min(self.MAX_DYNAMIC_INTERVAL_MINUTES, int(dynamic_interval_minutes)),
+            )
+        if static_interval_hours is not None:
+            self.static_interval_hours = max(
+                self.MIN_STATIC_INTERVAL_HOURS,
+                min(self.MAX_STATIC_INTERVAL_HOURS, int(static_interval_hours)),
+            )
+        if sync_devices_on_dynamic is not None:
+            self.sync_devices_on_dynamic = bool(sync_devices_on_dynamic)
+        if clear_calls_reserve:
+            self.calls_reserve = None
+        elif calls_reserve is not None:
+            self.calls_reserve = max(0, int(calls_reserve))
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO tado_cloud_settings (
+                    id, auto_sync_enabled, dynamic_interval_minutes,
+                    static_interval_hours, sync_devices_on_dynamic, calls_reserve, updated_at
+                )
+                VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                    auto_sync_enabled = excluded.auto_sync_enabled,
+                    dynamic_interval_minutes = excluded.dynamic_interval_minutes,
+                    static_interval_hours = excluded.static_interval_hours,
+                    sync_devices_on_dynamic = excluded.sync_devices_on_dynamic,
+                    calls_reserve = excluded.calls_reserve,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    1 if self.auto_sync_enabled else 0,
+                    self.dynamic_interval_minutes,
+                    self.static_interval_hours,
+                    1 if self.sync_devices_on_dynamic else 0,
+                    self.calls_reserve,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        if self._sync_wakeup_event is not None:
+            self._sync_wakeup_event.set()
+
+        logger.info(
+            "Updated cloud sync settings: enabled=%s, dynamic=%dmin, static=%dh, sync_devices=%s, reserve=%s",
+            self.auto_sync_enabled,
+            self.dynamic_interval_minutes,
+            self.static_interval_hours,
+            self.sync_devices_on_dynamic,
+            self.calls_reserve,
+        )
+        return self.get_sync_settings()
+
+    def _get_equipment_summary(self) -> Dict[str, int]:
+        """Count connected zones and devices from the database for quota budgeting."""
+        zone_count = 0
+        local_zones_count = 0
+        device_count = 0
+        thermostat_count = 0
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            zone_count = conn.execute("SELECT COUNT(*) FROM zones").fetchone()[0] or 0
+            try:
+                local_zones_count = (
+                    conn.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM zones z
+                        JOIN zone_schedule_config c ON z.zone_id = c.zone_id
+                        WHERE c.enabled = 1
+                        """
+                    ).fetchone()[0]
+                    or 0
+                )
+            except sqlite3.OperationalError:
+                local_zones_count = 0
+
+            device_count = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] or 0
+            thermostat_count = (
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM devices
+                    WHERE LOWER(COALESCE(device_type, '')) != 'internet_bridge'
+                      AND UPPER(COALESCE(model, '')) != 'IB01'
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        return {
+            'zone_count': zone_count,
+            'local_zones_count': local_zones_count,
+            'cloud_zones_count': max(0, zone_count - local_zones_count),
+            'device_count': device_count,
+            'thermostat_count': thermostat_count,
+        }
+
+    def calculate_sync_budget(self) -> Dict[str, Any]:
+        """Calculate daily cloud API consumption and safe max sync frequency from Tado quota and equipment."""
+        equipment = self._get_equipment_summary()
+        has_quota = bool(self.rate_limit and self.rate_limit.granted_calls)
+        daily_quota = int(self.rate_limit.granted_calls) if has_quota else self.FALLBACK_DAILY_QUOTA
+        remaining_calls = self.rate_limit.remaining_calls if self.rate_limit else None
+        period_seconds = (self.rate_limit.period_seconds if self.rate_limit and self.rate_limit.period_seconds else 86400)
+
+        calls_per_dynamic_sync = 2 if self.sync_devices_on_dynamic else 1
+        calls_per_static_sync = 2 if self.sync_devices_on_dynamic else 3
+        static_calls_per_day = round(calls_per_static_sync * (24.0 / self.static_interval_hours), 2)
+
+        # Equipment-aware daily reserve:
+        # - Cloud-controlled zones may still receive Smart Schedule toggles/manual cloud overrides
+        # - Connected devices affect manual battery refresh & diagnostics headroom
+        # - 10% safety margin (min 5 calls) for Tado app & token/manual calls
+        cloud_zones_reserve = equipment['cloud_zones_count'] * 2
+        device_reserve = equipment['device_count']
+        safety_buffer = max(5, round(daily_quota * 0.10))
+        auto_recommended_reserve = cloud_zones_reserve + device_reserve + safety_buffer
+        effective_reserve = self.calls_reserve if self.calls_reserve is not None else auto_recommended_reserve
+
+        available_raw = max(0.0, daily_quota - static_calls_per_day)
+        available_safe = max(0.0, daily_quota - static_calls_per_day - effective_reserve)
+
+        max_syncs_raw = int(available_raw // calls_per_dynamic_sync)
+        max_syncs_safe = int(available_safe // calls_per_dynamic_sync)
+
+        raw_min_interval = math.ceil(1440.0 / max_syncs_raw) if max_syncs_raw > 0 else None
+        safe_min_interval = math.ceil(1440.0 / max_syncs_safe) if max_syncs_safe > 0 else None
+
+        configured_syncs_per_day = round(1440.0 / self.dynamic_interval_minutes, 1) if self.auto_sync_enabled else 0.0
+        configured_dynamic_calls_per_day = round(configured_syncs_per_day * calls_per_dynamic_sync, 1)
+        configured_total_calls_per_day = round(
+            (configured_dynamic_calls_per_day + static_calls_per_day) if self.auto_sync_enabled else 0.0,
+            1,
+        )
+
+        if not self.auto_sync_enabled:
+            budget_status = 'paused'
+        elif configured_total_calls_per_day > daily_quota:
+            budget_status = 'exceeds_limit'
+        elif configured_total_calls_per_day > (daily_quota - effective_reserve):
+            budget_status = 'warning'
+        else:
+            budget_status = 'safe'
+
+        next_dynamic_in = None
+        if self.auto_sync_enabled and self.last_dynamic_sync > 0:
+            next_dynamic_in = max(0, int((self.dynamic_interval_minutes * 60) - (time.time() - self.last_dynamic_sync)))
+
+        return {
+            'settings': self.get_sync_settings(),
+            'equipment': equipment,
+            'quota': {
+                'daily_quota': daily_quota,
+                'remaining_calls': remaining_calls,
+                'period_seconds': period_seconds,
+                'resets_at': self.rate_limit.resets_at.isoformat() if (self.rate_limit and self.rate_limit.resets_at) else None,
+                'quota_source': 'tado_api' if has_quota else 'default_fallback',
+            },
+            'calculation': {
+                'calls_per_dynamic_sync': calls_per_dynamic_sync,
+                'calls_per_static_sync': calls_per_static_sync,
+                'static_calls_per_day': static_calls_per_day,
+                'auto_recommended_reserve_calls': auto_recommended_reserve,
+                'effective_reserve_calls': effective_reserve,
+                'reserve_breakdown': {
+                    'cloud_zones_reserve': cloud_zones_reserve,
+                    'device_reserve': device_reserve,
+                    'safety_buffer': safety_buffer,
+                },
+                'available_calls_for_dynamic_raw': round(available_raw, 1),
+                'available_calls_for_dynamic_safe': round(available_safe, 1),
+                'max_syncs_per_day_raw': max_syncs_raw,
+                'max_syncs_per_day_safe': max_syncs_safe,
+                'max_total_calls_per_day_safe': round(static_calls_per_day + max_syncs_safe * calls_per_dynamic_sync, 1),
+                'min_interval_minutes_raw': max(self.MIN_DYNAMIC_INTERVAL_MINUTES, raw_min_interval) if raw_min_interval else None,
+                'min_interval_minutes_safe': max(self.MIN_DYNAMIC_INTERVAL_MINUTES, safe_min_interval) if safe_min_interval else None,
+                'theoretical_min_interval_minutes_raw': raw_min_interval,
+                'theoretical_min_interval_minutes_safe': safe_min_interval,
+                'configured_syncs_per_day': configured_syncs_per_day,
+                'configured_dynamic_calls_per_day': configured_dynamic_calls_per_day,
+                'configured_total_calls_per_day': configured_total_calls_per_day,
+                'headroom_calls_raw': round(daily_quota - configured_total_calls_per_day, 1),
+                'headroom_calls_safe': round(daily_quota - effective_reserve - configured_total_calls_per_day, 1),
+                'status': budget_status,
+                'next_dynamic_sync_in_seconds': next_dynamic_in,
+                'last_dynamic_sync_at': self.last_dynamic_sync if self.last_dynamic_sync > 0 else None,
+                'last_static_sync_at': self.last_static_sync if self.last_static_sync > 0 else None,
+            },
+        }
+
     def start_background_sync(self):
-        """Start background task with differential caching (4h battery, 24h config)."""
+        """Start background cloud sync task using configured intervals."""
         if self._refresh_task and not self._refresh_task.done():
             logger.debug("Background sync already running")
             return
 
         self._refresh_task = asyncio.create_task(self._background_sync_loop())
-        logger.info("Started background cloud sync (4h battery, 24h config)")
+        logger.info(
+            "Started background cloud sync (%dmin dynamic, %dh static)",
+            self.dynamic_interval_minutes,
+            self.static_interval_hours,
+        )
 
     async def _background_sync_loop(self):
-        """Background task to sync cloud data with differential caching strategy.
-
-        Strategy:
-        - Dynamic data (battery status, online/offline): Every 4 hours (6 calls/day)
-          - zoneStates (includes battery status)
-          - deviceList (includes connection status)
-        - Static data (zone names, home config): Every 24 hours (1 call/day)
-          - home info
-          - zones (room configuration)
-
-        Total: ~7 API calls per day (well under 100/day limit)
-        Token refresh happens on-demand when making API calls.
-        """
-        # Track separate timers for dynamic vs static data
-        last_dynamic_sync = 0
-        last_static_sync = 0
-        dynamic_interval = 4 * 3600  # 4 hours
-        static_interval = 24 * 3600  # 24 hours
+        """Background task to sync cloud data with configurable differential intervals."""
+        self._sync_wakeup_event = asyncio.Event()
+        initial_delay_done = False
 
         while True:
             try:
-                # Wait 1 minute on first start to let authentication complete
-                if last_dynamic_sync == 0:
-                    await asyncio.sleep(60)
+                # Wait 1 minute on first start to let authentication complete (wakeable if user updates settings)
+                if not initial_delay_done:
+                    initial_delay_done = True
+                    try:
+                        await asyncio.wait_for(self._sync_wakeup_event.wait(), timeout=60)
+                        self._sync_wakeup_event.clear()
+                    except asyncio.TimeoutError:
+                        pass
 
+                if not self.auto_sync_enabled:
+                    logger.debug("Background cloud sync is paused by configuration")
+                    try:
+                        await asyncio.wait_for(self._sync_wakeup_event.wait(), timeout=3600)
+                        self._sync_wakeup_event.clear()
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                dynamic_interval = max(self.MIN_DYNAMIC_INTERVAL_MINUTES, self.dynamic_interval_minutes) * 60
+                static_interval = max(self.MIN_STATIC_INTERVAL_HOURS, self.static_interval_hours) * 3600
                 current_time = time.time()
 
                 # Try to sync if authenticated
                 if self.is_authenticated() or await self.ensure_authenticated():
-                    # Determine what needs syncing
-                    sync_dynamic = (current_time - last_dynamic_sync) >= dynamic_interval
-                    sync_static = (current_time - last_static_sync) >= static_interval
+                    sync_dynamic = (current_time - self.last_dynamic_sync) >= dynamic_interval
+                    sync_static = (current_time - self.last_static_sync) >= static_interval
 
                     if sync_dynamic or sync_static:
                         sync_type = []
                         if sync_dynamic:
-                            sync_type.append("dynamic (battery/status)")
+                            sync_type.append("dynamic (states/battery)")
                         if sync_static:
                             sync_type.append("static (config)")
 
                         logger.info(f"Running cloud sync: {', '.join(sync_type)}...")
 
                         try:
-                            # Always fetch dynamic data when it's time
                             zone_states = None
                             devices = None
                             if sync_dynamic:
-                                zone_states = await self.get_zone_states()
-                                devices = await self.get_device_list()
-                                last_dynamic_sync = current_time
+                                zone_states = await self.get_zone_states(force_refresh=True)
+                                if self.sync_devices_on_dynamic:
+                                    devices = await self.get_device_list(force_refresh=True)
+                                self.last_dynamic_sync = current_time
 
-                            # Only fetch static data every 24 hours
                             home_info = None
                             zones = None
                             if sync_static:
-                                home_info = await self.get_home_info()
-                                zones = await self.get_zones()
-                                last_static_sync = current_time
+                                home_info = await self.get_home_info(force_refresh=True)
+                                zones = await self.get_zones(force_refresh=True)
+                                if not self.sync_devices_on_dynamic and devices is None:
+                                    devices = await self.get_device_list(force_refresh=True)
+                                self.last_static_sync = current_time
 
-                                # Purge old history if configured (once per day is sufficient)
+                                # Purge old history if configured (once per static sync)
                                 if self.purge_history_days:
                                     purge_result = self.tado_api.state_manager.purge_device_history(self.purge_history_days)
                                     logger.debug(
@@ -666,44 +944,47 @@ class TadoCloudAPI:
                                     self.tado_api.state_manager._load_device_cache()
                                     self.tado_api.state_manager._load_zone_cache()
 
-                                # Calculate next sync time (use shorter of the two intervals)
-                                next_dynamic_in = dynamic_interval - (time.time() - last_dynamic_sync)
-                                next_static_in = static_interval - (time.time() - last_static_sync)
+                                next_dynamic_in = dynamic_interval - (time.time() - self.last_dynamic_sync)
+                                next_static_in = static_interval - (time.time() - self.last_static_sync)
                                 sleep_time = max(60, min(next_dynamic_in, next_static_in))
                             else:
                                 logger.error("Cloud sync failed")
-                                # Sync failed - retry in 1 hour
-                                sleep_time = 3600
+                                sleep_time = min(3600, dynamic_interval)
 
                         except Exception as e:
                             logger.error(f"Error during cloud sync: {e}")
-                            # Error during sync - retry in 1 hour
-                            sleep_time = 3600
+                            sleep_time = min(3600, dynamic_interval)
                     else:
-                        # Calculate next sync time
-                        next_dynamic_in = dynamic_interval - (current_time - last_dynamic_sync)
-                        next_static_in = static_interval - (current_time - last_static_sync)
+                        next_dynamic_in = dynamic_interval - (current_time - self.last_dynamic_sync)
+                        next_static_in = static_interval - (current_time - self.last_static_sync)
                         sleep_time = max(60, min(next_dynamic_in, next_static_in))
                 else:
                     logger.warning("Skipping cloud sync - not authenticated")
-                    # Not authenticated - retry in 5 minutes
                     sleep_time = 300
 
-                # Sleep until next sync
                 if sleep_time >= 3600:
                     hours = sleep_time / 3600
                     logger.info(f"Next cloud sync in {hours:.1f} hour(s)")
                 else:
                     minutes = sleep_time / 60
                     logger.info(f"Next cloud sync in {minutes:.0f} minute(s)")
-                await asyncio.sleep(sleep_time)
+
+                try:
+                    await asyncio.wait_for(self._sync_wakeup_event.wait(), timeout=sleep_time)
+                    self._sync_wakeup_event.clear()
+                except asyncio.TimeoutError:
+                    pass
 
             except asyncio.CancelledError:
                 logger.info("Background cloud sync task cancelled")
                 break
             except Exception as e:
                 logger.error(f"Error in background sync loop: {e}")
-                await asyncio.sleep(3600)  # Wait 1 hour before retrying
+                try:
+                    await asyncio.wait_for(self._sync_wakeup_event.wait(), timeout=3600)
+                    self._sync_wakeup_event.clear()
+                except asyncio.TimeoutError:
+                    pass
 
     async def stop_background_sync(self):
         """Stop the background sync task."""
@@ -1103,10 +1384,12 @@ class TadoCloudAPI:
 
         Returns:
             Home info dict or None on error
-
-        Note: Cached for 24 hours (static configuration data)
         """
-        return await self._fetch_with_cache('', cache_lifetime_hours=24.0, force_refresh=force_refresh)
+        return await self._fetch_with_cache(
+            '',
+            cache_lifetime_hours=float(self.static_interval_hours),
+            force_refresh=force_refresh,
+        )
 
     async def get_zones(self, force_refresh: bool = False) -> Optional[list]:
         """
@@ -1117,10 +1400,12 @@ class TadoCloudAPI:
 
         Returns:
             List of zone dicts or None on error
-
-        Note: Cached for 24 hours (static configuration data)
         """
-        return await self._fetch_with_cache('zones', cache_lifetime_hours=24.0, force_refresh=force_refresh)
+        return await self._fetch_with_cache(
+            'zones',
+            cache_lifetime_hours=float(self.static_interval_hours),
+            force_refresh=force_refresh,
+        )
 
     async def get_zone_states(self, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         """
@@ -1131,10 +1416,12 @@ class TadoCloudAPI:
 
         Returns:
             Zone states dict or None on error
-
-        Note: Cached for 4 hours (includes battery status, changes frequently)
         """
-        return await self._fetch_with_cache('zoneStates', cache_lifetime_hours=4.0, force_refresh=force_refresh)
+        return await self._fetch_with_cache(
+            'zoneStates',
+            cache_lifetime_hours=max(0.05, self.dynamic_interval_minutes / 60.0),
+            force_refresh=force_refresh,
+        )
 
     async def get_device_list(self, force_refresh: bool = False) -> Optional[list]:
         """
@@ -1147,10 +1434,17 @@ class TadoCloudAPI:
 
         Returns:
             List of device dicts or None on error
-
-        Note: Cached for 4 hours (includes battery status, changes frequently)
         """
-        return await self._fetch_with_cache('deviceList', cache_lifetime_hours=4.0, force_refresh=force_refresh)
+        ttl_hours = (
+            max(0.05, self.dynamic_interval_minutes / 60.0)
+            if self.sync_devices_on_dynamic
+            else float(self.static_interval_hours)
+        )
+        return await self._fetch_with_cache(
+            'deviceList',
+            cache_lifetime_hours=ttl_hours,
+            force_refresh=force_refresh,
+        )
 
     async def refresh_all_cache(self):
         """Refresh all cached endpoints from Tado Cloud API."""

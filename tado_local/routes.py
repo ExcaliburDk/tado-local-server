@@ -154,6 +154,15 @@ class EarlyStartZoneConfigRequest(BaseModel):
     heating_rate_c_per_hour: Optional[float] = Field(default=None, ge=0.2, le=10.0)
 
 
+class CloudSyncSettingsRequest(BaseModel):
+    auto_sync_enabled: Optional[bool] = None
+    dynamic_interval_minutes: Optional[int] = Field(default=None, ge=5, le=1440)
+    static_interval_hours: Optional[int] = Field(default=None, ge=1, le=168)
+    sync_devices_on_dynamic: Optional[bool] = None
+    calls_reserve: Optional[int] = Field(default=None, ge=0, le=50000)
+    clear_calls_reserve: bool = False
+
+
 def _build_valve_fields(tado_api, zone_id: Optional[int], cur_heating: Optional[int], current_temp: Optional[float], target_temp: Optional[float], real_valve_position: Optional[int] = None) -> Dict[str, Any]:
     """Compute local estimated valve opening (%) and attach cached Cloud heatingPower (%)."""
     skills = getattr(tado_api, 'skills_manager', None)
@@ -320,6 +329,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 # Add rate limit info if available
                 if cloud.rate_limit and cloud.rate_limit.granted_calls:
                     cloud_status["rate_limit"] = cloud.rate_limit.to_dict()
+
+                if hasattr(cloud, "get_sync_settings"):
+                    cloud_status["sync_settings"] = cloud.get_sync_settings()
 
                 # Add authentication info if currently authenticating
                 if cloud.is_authenticating and cloud.auth_verification_uri:
@@ -2725,6 +2737,39 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         except Exception as e:
             logger.error(f"Error refreshing cloud data: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to refresh cloud data: {str(e)}")
+
+    @app.get("/api/cloud/sync", tags=["Admin"])
+    async def get_cloud_sync_settings(api_key: Optional[str] = Depends(get_api_key)):
+        """Get Tado Cloud sync schedule settings, rate limit, equipment counts, and daily call budget."""
+        tado_api = get_tado_api()
+        cloud_api = getattr(tado_api, 'cloud_api', None) if tado_api else None
+        if not cloud_api or not hasattr(cloud_api, 'calculate_sync_budget'):
+            raise HTTPException(status_code=503, detail="Cloud API sync settings not available")
+        return cloud_api.calculate_sync_budget()
+
+    @app.post("/api/cloud/sync", tags=["Admin"])
+    async def update_cloud_sync_settings(
+        request: CloudSyncSettingsRequest,
+        api_key: Optional[str] = Depends(get_api_key)
+    ):
+        """Update Tado Cloud sync frequency and reserve settings, returning updated budget calculation."""
+        tado_api = get_tado_api()
+        cloud_api = getattr(tado_api, 'cloud_api', None) if tado_api else None
+        if not cloud_api or not hasattr(cloud_api, 'update_sync_settings'):
+            raise HTTPException(status_code=503, detail="Cloud API sync settings not available")
+        try:
+            cloud_api.update_sync_settings(
+                auto_sync_enabled=request.auto_sync_enabled,
+                dynamic_interval_minutes=request.dynamic_interval_minutes,
+                static_interval_hours=request.static_interval_hours,
+                sync_devices_on_dynamic=request.sync_devices_on_dynamic,
+                calls_reserve=request.calls_reserve,
+                clear_calls_reserve=request.clear_calls_reserve,
+            )
+            return cloud_api.calculate_sync_budget()
+        except Exception as e:
+            logger.error(f"Error updating cloud sync settings: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
     @app.get("/purgehistory/info", tags=["Admin"])
     async def get_history_status(api_key: Optional[str] = Depends(get_api_key)):
