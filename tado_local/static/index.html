@@ -1460,6 +1460,39 @@
             border-color: rgba(100, 181, 246, 0.4);
         }
 
+        .zone-source-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-bottom: 4px;
+        }
+        .zone-source-split {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            margin-left: 6px;
+        }
+        .pill-badge-source-local {
+            background: rgba(14, 165, 233, 0.15);
+            color: #0369a1;
+            border-color: rgba(14, 165, 233, 0.42);
+        }
+        [data-theme="dark"] .pill-badge-source-local {
+            background: rgba(56, 189, 248, 0.18);
+            color: #7dd3fc;
+            border-color: rgba(56, 189, 248, 0.42);
+        }
+        .pill-badge-source-tado {
+            background: rgba(245, 158, 11, 0.13);
+            color: #b45309;
+            border-color: rgba(245, 158, 11, 0.36);
+        }
+        [data-theme="dark"] .pill-badge-source-tado {
+            background: rgba(251, 191, 36, 0.16);
+            color: #fcd34d;
+            border-color: rgba(251, 191, 36, 0.38);
+        }
+
         .schedule-overrule-box {
             display: flex;
             justify-content: space-between;
@@ -2038,6 +2071,7 @@
         <div class="status-bar" id="status-bar" style="display: none;">
             <div class="status-item">
                 <span class="status-value" id="zone-count">-</span> zones
+                <span class="zone-source-split" id="zone-source-summary"></span>
             </div>
             <div class="status-item">
                 Cloud: <span class="status-value" id="cloud-status">-</span>
@@ -2099,6 +2133,7 @@
                     <div class="modal-title-wrap">
                         <h2 class="modal-title" id="modal-zone-name">Zone</h2>
                         <span class="modal-current-badge">Currently <strong id="modal-current-temp">--°</strong></span>
+                        <span id="modal-control-badge" class="pill-badge"></span>
                         <span id="modal-battery-warning" class="pill-badge pill-badge-battery" style="display: none;">🪫 Low battery</span>
                     </div>
                     <div class="modal-header-actions">
@@ -2178,7 +2213,7 @@
                             <div class="schedule-overrule-desc">Control heating 100% locally on your LAN. Bypasses the Tado Cloud app schedule for this room.</div>
                         </div>
                     </div>
-                    <span id="schedule-status-pill" class="pill-badge">Cloud Mode</span>
+                    <span id="schedule-status-pill" class="pill-badge pill-badge-source-tado">☁️ Tado Server Active</span>
                 </div>
 
                 <!-- Day selector pills -->
@@ -2831,9 +2866,48 @@
             statusBar.style.display = 'flex';
             
             document.getElementById('zone-count').textContent = data.count || 0;
+
+            const summaryEl = document.getElementById('zone-source-summary');
+            if (summaryEl) {
+                const localCount = zones.filter(z => z.local_schedule_enabled).length;
+                const tadoCount = zones.length - localCount;
+                summaryEl.innerHTML = zones.length > 0
+                    ? `<span class="pill-badge pill-badge-source-local" title="Rooms controlled by Local Server">🏠 ${localCount} Local</span><span class="pill-badge pill-badge-source-tado" title="Rooms still controlled by official Tado Server">☁️ ${tadoCount} Tado</span>`
+                    : '';
+            }
             
             const now = new Date();
             document.getElementById('last-update').textContent = now.toLocaleTimeString();
+        }
+
+        function getControlSourceMeta(zone) {
+            const isLocal = !!(zone && zone.local_schedule_enabled);
+            const blocks = (zone && typeof zone.local_schedule_blocks === 'number') ? zone.local_schedule_blocks : null;
+            if (isLocal) {
+                const blockHint = blocks === 0 ? ' (0 blocks)' : '';
+                const title = blocks === 0
+                    ? 'Local Server enabled, but no schedule blocks are saved yet'
+                    : `Controlled locally by Local Server (${blocks !== null ? blocks + ' schedule blocks' : 'local schedule'} overruling Tado Cloud)`;
+                return {
+                    className: 'pill-badge pill-badge-source-local',
+                    label: `🏠 Local Server${blockHint}`,
+                    title
+                };
+            }
+            return {
+                className: 'pill-badge pill-badge-source-tado',
+                label: '☁️ Tado Server',
+                title: 'Controlled by official Tado Cloud server (local schedule off)'
+            };
+        }
+
+        function updateModalControlBadge(zone) {
+            const badge = document.getElementById('modal-control-badge');
+            if (!badge || !zone) return;
+            const meta = getControlSourceMeta(zone);
+            badge.className = meta.className;
+            badge.textContent = meta.label;
+            badge.title = meta.title;
         }
 
         // Calculate dew point using Magnus formula
@@ -2970,9 +3044,8 @@
                     ? `<span class="pill-badge pill-badge-battery">🪫 Low battery</span>` 
                     : '';
 
-                const scheduleBadge = zone.local_schedule_enabled 
-                    ? `<span class="pill-badge pill-badge-schedule" title="Local Schedule Engine active (overrules Tado App)">📅 Local</span>` 
-                    : '';
+                const sourceMeta = getControlSourceMeta(zone);
+                const sourceBadge = `<span class="${sourceMeta.className}" title="${sourceMeta.title}">${sourceMeta.label}</span>`;
 
                 const windowAlertBadge = zone.open_window_active
                     ? `<span class="pill-badge pill-badge-window-alert" onclick="event.stopPropagation(); cancelWindowOpen(${zone.zone_id})" title="Window Open detected - heating paused! Click to resume heating">🪟 Paused ${zone.open_window_remaining ? Math.ceil(zone.open_window_remaining / 60) + 'm' : ''} ✕</span>`
@@ -2994,13 +3067,13 @@
                                 <button class="btn-card-blink" onclick="event.stopPropagation(); identifyZone(${zone.zone_id}, this)" title="Blink thermostat display in this room">✨ Blink</button>
                             </div>
                         </div>
+                        <div class="zone-source-row">${sourceBadge}</div>
                         <div class="zone-card-body">
                             <div class="zone-temp">${tempHtml}<span class="zone-temp-unit">°</span></div>
                         </div>
                         <div class="zone-pills-row">
                             ${statusBadge}
                             ${valveBadge}
-                            ${scheduleBadge}
                             ${windowAlertBadge}
                             ${valveFlushBadge}
                             ${awayBadge}
@@ -3023,6 +3096,7 @@
             document.getElementById('modal-zone-name').textContent = currentZone.name;
             document.getElementById('modal-current-temp').textContent = 
                 `${state.cur_temp_c !== null && state.cur_temp_c !== undefined ? state.cur_temp_c.toFixed(1) : '--'}°`;
+            updateModalControlBadge(currentZone);
             
             // Populate zone skills tab
             updateZoneSkillsTab(currentZone);
@@ -3544,11 +3618,11 @@
             const pill = document.getElementById('schedule-status-pill');
             if (!pill) return;
             if (currentSchedule.enabled) {
-                pill.className = 'pill-badge pill-badge-schedule';
-                pill.textContent = '⚡ Local Overrule Active';
+                pill.className = 'pill-badge pill-badge-source-local';
+                pill.textContent = '🏠 Local Server Active';
             } else {
-                pill.className = 'pill-badge';
-                pill.textContent = 'Cloud / Manual Mode';
+                pill.className = 'pill-badge pill-badge-source-tado';
+                pill.textContent = '☁️ Tado Server Active';
             }
         }
 
@@ -3699,6 +3773,11 @@
 
                 // Update current zone state and dashboard in background
                 currentZone.local_schedule_enabled = isEnabled;
+                currentZone.local_schedule_blocks = Array.isArray(currentSchedule.blocks) ? currentSchedule.blocks.length : 0;
+                currentZone.control_source = isEnabled ? 'local' : 'tado_cloud';
+                updateModalControlBadge(currentZone);
+                renderZones();
+                updateStatus({ count: zones.length });
                 setTimeout(loadZones, 500);
             } catch (err) {
                 saveBtn.disabled = false;
@@ -3770,10 +3849,14 @@
                         body: JSON.stringify({ enabled: enabled })
                     });
                     currentZone.local_schedule_enabled = enabled;
+                    currentZone.control_source = enabled ? 'local' : 'tado_cloud';
+                    updateModalControlBadge(currentZone);
+                    renderZones();
+                    updateStatus({ count: zones.length });
                     updateActiveBlockInfo();
                     setTimeout(loadZones, 500);
                 } catch (err) {
-                    console.error('Kunne ikke skifte overrule:', err);
+                    console.error('Could not toggle local schedule:', err);
                 }
             });
         }

@@ -22,6 +22,7 @@ import logging
 import os
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -297,7 +298,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 "active_listeners": len(tado_api.event_listeners),
                 "events_received": tado_api.change_tracker.get('events_received', 0),
                 "polling_changes": tado_api.change_tracker.get('polling_changes', 0),
-                "uptime": time.time() - (tado_api.last_update or time.time())
+                "uptime": time.time() - (tado_api.last_update or time.time()),
+                "timezone": os.environ.get("TZ") or (datetime.now().astimezone().tzname() or "UTC"),
+                "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
 
             # Add cloud API status if available
@@ -733,6 +736,10 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     'cloud_valve_updated_at': zone_info.get('cloud_valve_updated_at'),
                 }
 
+            zone_sched = sched_summary.get(zone_id, {}) if isinstance(sched_summary, dict) else {}
+            is_sched_enabled = bool(zone_sched.get('enabled', False)) if isinstance(zone_sched, dict) else False
+            sched_blocks_count = int(zone_sched.get('block_count', 0)) if isinstance(zone_sched, dict) else 0
+
             zones.append({
                 'zone_id': zone_id,
                 'name': name,
@@ -749,7 +756,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'window_rest_time': window_rest_time,
                 'min_temp': MIN_TARGET_TEMPERATURE,
                 'max_temp': MAX_TARGET_TEMPERATURE,
-                'local_schedule_enabled': bool(sched_summary.get(zone_id, {}).get('enabled', False)) if isinstance(sched_summary, dict) and isinstance(sched_summary.get(zone_id), dict) else False,
+                'local_schedule_enabled': is_sched_enabled,
+                'local_schedule_blocks': sched_blocks_count,
+                'control_source': 'local' if is_sched_enabled else 'tado_cloud',
                 'open_window_active': bool(open_windows.get(zone_id)) if isinstance(open_windows, dict) else False,
                 'open_window_remaining': open_windows.get(zone_id, {}).get('remaining_seconds') if isinstance(open_windows, dict) and isinstance(open_windows.get(zone_id), dict) else None,
                 'thermal_profile': thermal_profiles.get(zone_id) if isinstance(thermal_profiles, dict) else None,
@@ -1113,12 +1122,15 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             }
 
         is_sched_enabled = False
+        sched_blocks_count = 0
         scheduler = getattr(tado_api, 'scheduler', None)
         if scheduler and hasattr(scheduler, 'get_zone_schedule'):
             try:
                 res = scheduler.get_zone_schedule(zone_id)
                 if isinstance(res, dict):
                     is_sched_enabled = bool(res.get('enabled', False))
+                    blocks = res.get('blocks', [])
+                    sched_blocks_count = len(blocks) if isinstance(blocks, list) else 0
             except Exception as e:
                 logger.debug(f"Could not fetch schedule for zone {zone_id}: {e}")
 
@@ -1139,6 +1151,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             'min_temp': MIN_TARGET_TEMPERATURE,
             'max_temp': MAX_TARGET_TEMPERATURE,
             'local_schedule_enabled': is_sched_enabled,
+            'local_schedule_blocks': sched_blocks_count,
+            'control_source': 'local' if is_sched_enabled else 'tado_cloud',
             'state': state_summary
         }
 

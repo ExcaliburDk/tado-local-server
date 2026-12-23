@@ -599,6 +599,37 @@ class TestGetZones:
         assert data["zone"]['state']['mode'] == 1
         assert data["zone"]['state']['cur_heating'] == 1
         assert data["zone"]['state']['window_open'] is True
+        assert data["zone"]["control_source"] == "tado_cloud"
+        assert data["zone"]["local_schedule_blocks"] == 0
+
+    def test_get_zones_control_source_reflects_local_schedule(self, client, mock_api):
+        """Test that GET /zones and GET /zones/{id} mark local vs tado_cloud rooms."""
+        mock_scheduler = Mock()
+        mock_scheduler.get_all_schedules.return_value = {
+            1: {"zone_id": 1, "enabled": True, "block_count": 3},
+            2: {"zone_id": 2, "enabled": False, "block_count": 0},
+        }
+        mock_scheduler.get_zone_schedule.return_value = {
+            "zone_id": 1,
+            "enabled": True,
+            "blocks": [{"id": 1}, {"id": 2}, {"id": 3}],
+        }
+        mock_api.scheduler = mock_scheduler
+
+        res_all = client.get("/zones")
+        assert res_all.status_code == 200
+        by_id = {z["zone_id"]: z for z in res_all.json()["zones"]}
+        assert by_id[1]["local_schedule_enabled"] is True
+        assert by_id[1]["local_schedule_blocks"] == 3
+        assert by_id[1]["control_source"] == "local"
+        assert by_id[2]["local_schedule_enabled"] is False
+        assert by_id[2]["local_schedule_blocks"] == 0
+        assert by_id[2]["control_source"] == "tado_cloud"
+
+        res_one = client.get("/zones/1")
+        assert res_one.status_code == 200
+        assert res_one.json()["zone"]["control_source"] == "local"
+        assert res_one.json()["zone"]["local_schedule_blocks"] == 3
 
     def test_get_zone_nonexistent(self, client, state_manager):
         """Test GET /zones/{zone_id} with nonexistent zone."""

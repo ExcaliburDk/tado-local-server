@@ -130,12 +130,28 @@ fi
 echo "Ensuring volume exists: $DATA_VOLUME..."
 docker_cmd volume create "$DATA_VOLUME" >/dev/null
 
-echo "Starting container $CONTAINER_NAME on port $HOST_PORT..."
+# Auto-detect host timezone unless TZ is explicitly supplied
+if [ -z "${TZ:-}" ]; then
+    if [ -f /etc/timezone ]; then
+        TZ="$(tr -d '\r\n' < /etc/timezone)"
+    elif [ -L /etc/localtime ]; then
+        case "$(readlink /etc/localtime 2>/dev/null || true)" in
+            *zoneinfo/*) TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')" ;;
+        esac
+    fi
+    if [ -z "${TZ:-}" ] && [ -f /etc/TZ ]; then
+        TZ="$(tr -d '\r\n' < /etc/TZ)"
+    fi
+    TZ="${TZ:-UTC}"
+fi
+
+echo "Starting container $CONTAINER_NAME on port $HOST_PORT (TZ=$TZ)..."
 docker_cmd run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
     --user 0:0 \
     -p "$HOST_PORT:$CONTAINER_PORT" \
+    -e TZ="$TZ" \
     -e EXTERNAL_PORT="$HOST_PORT" \
     -e HOME_NAME="${HOME_NAME:-Tado Local Server}" \
     -v "$DATA_VOLUME:/data" \

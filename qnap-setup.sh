@@ -55,11 +55,27 @@ if [ "$CONTAINER_NAME" = "Tado-Local-Server" ] && docker container inspect tado-
     docker rm -f tado-local-test >/dev/null
 fi
 
-echo "Starting container $CONTAINER_NAME..."
+# Auto-detect host timezone unless TZ is explicitly supplied
+if [ -z "${TZ:-}" ]; then
+    if [ -f /etc/timezone ]; then
+        TZ="$(tr -d '\r\n' < /etc/timezone)"
+    elif [ -L /etc/localtime ]; then
+        case "$(readlink /etc/localtime 2>/dev/null || true)" in
+            *zoneinfo/*) TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')" ;;
+        esac
+    fi
+    if [ -z "${TZ:-}" ] && [ -f /etc/TZ ]; then
+        TZ="$(tr -d '\r\n' < /etc/TZ)"
+    fi
+    TZ="${TZ:-UTC}"
+fi
+
+echo "Starting container $CONTAINER_NAME (TZ=$TZ)..."
 docker run -d \
     --name "$CONTAINER_NAME" \
     --user 0:0 \
     -p "$HOST_PORT:4407" \
+    -e TZ="$TZ" \
     -v "$VOLUME_NAME:/data" \
     --restart unless-stopped \
     "$IMAGE_NAME" >/dev/null
