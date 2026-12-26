@@ -576,3 +576,21 @@ class TestSkillsManager:
         await api._recover_device_if_needed(10, zone_id=1)
         assert 10 not in api.offline_devices
         api.scheduler.evaluate_zone.assert_awaited_once_with(1, force=True)
+
+    def test_version_numbers_consistent(self):
+        """Ensure __version__.py, pyproject.toml, and HA config.yaml match."""
+        import re
+        from pathlib import Path
+        from tado_local.__version__ import __version__
+
+        root = Path(__file__).resolve().parent.parent
+        pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        ha_path = root / "home-assistant" / "config.yaml"
+        ha_config_text = ha_path.read_text(encoding="utf-8")
+
+        m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
+        m_ha = re.search(r'^version:\s*"([^"]+)"', ha_config_text, re.MULTILINE)
+        assert m_py is not None, "version missing in pyproject.toml"
+        assert m_ha is not None, "version missing in home-assistant/config.yaml"
+        assert __version__ == m_py.group(1) == m_ha.group(1)
+

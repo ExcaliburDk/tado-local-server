@@ -951,7 +951,7 @@
                 <div class="brand-wrap">
                     <div class="brand-title-row">
                         <span class="brand-title" id="home-name">Tado Local</span>
-                        <span class="version-pill" id="version-badge">v2.0</span>
+                        <span class="version-pill" id="version-badge">v2.1</span>
                         <button id="demo-mode-badge" class="version-pill" style="display:none; background:var(--m3-secondary-container); color:var(--m3-on-secondary-container); border:none; cursor:pointer;" onclick="exitDemoMode()" title="Click to exit Test Mode and return to Bridge Setup">🧪 Test Mode · Exit</button>
                     </div>
                     <div class="brand-sub" id="header-sub">Loading rooms &amp; status…</div>
@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.0.0</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.1.0</span>
             </div>
         </footer>
     </div>
@@ -2123,7 +2123,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.0', 'Menu & System Controls', () => openMenuSheet());
+            openSheet('menu', 'Tado Local v2.1', 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = `
                 ${isDemoMode ? `

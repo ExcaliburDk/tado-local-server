@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tado-local"
-version = "1.0.0a1"
+version = "2.1.0"
 description = "Tado-Local - Exposing Tado as local API"
 readme = "README.md"
 requires-python = ">=3.11"

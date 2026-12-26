@@ -32,4 +32,4 @@
 # - 1.1.1: Bug fix update
 # - 2.0.0: Major breaking change
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
