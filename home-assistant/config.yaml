@@ -1,6 +1,6 @@
 name: "TadoLocal Server"
 description: "TadoLocal Server, based on AmpScm/TadoLocal"
-version: "2.1.0"
+version: "2.1.1"
 slug: "tado-local-server"
 url: "https://github.com/AmpScm/TadoLocal"
 init: false

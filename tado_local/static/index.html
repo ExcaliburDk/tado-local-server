@@ -951,7 +951,7 @@
                 <div class="brand-wrap">
                     <div class="brand-title-row">
                         <span class="brand-title" id="home-name">Tado Local</span>
-                        <span class="version-pill" id="version-badge">v2.1</span>
+                        <span class="version-pill" id="version-badge">v2.1.1</span>
                         <button id="demo-mode-badge" class="version-pill" style="display:none; background:var(--m3-secondary-container); color:var(--m3-on-secondary-container); border:none; cursor:pointer;" onclick="exitDemoMode()" title="Click to exit Test Mode and return to Bridge Setup">🧪 Test Mode · Exit</button>
                     </div>
                     <div class="brand-sub" id="header-sub">Loading rooms &amp; status…</div>
@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.1.0</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.1.1</span>
             </div>
         </footer>
     </div>
@@ -1083,13 +1083,14 @@
                 return pts;
             };
 
-            const evalAir = (temp, hum) => {
+            const evalAir = (temp, hum, threshold = 70) => {
                 if (temp === null || temp === undefined || hum === null || hum === undefined) return { mold_risk: 'unknown', mold_risk_label: 'Unknown' };
                 const a = 17.27, b = 237.7;
                 const alpha = ((a * temp) / (b + temp)) + Math.log(hum / 100.0);
                 const dp = Math.round(((b * alpha) / (a - alpha)) * 10) / 10;
-                if (hum >= 70) return { temp, humidity: hum, dew_point: dp, mold_risk: 'high', mold_risk_label: 'High Mold Risk', recommendation_label: 'Open window to reduce humidity' };
-                if (hum >= 60) return { temp, humidity: hum, dew_point: dp, mold_risk: 'moderate', mold_risk_label: 'Elevated Humidity', recommendation_label: 'Consider airing out soon' };
+                const mod = Math.max(40, threshold - 10);
+                if (hum >= threshold) return { temp, humidity: hum, dew_point: dp, mold_risk: 'high', mold_risk_label: 'High Mold Risk', recommendation_label: 'Open window to reduce humidity' };
+                if (hum >= mod) return { temp, humidity: hum, dew_point: dp, mold_risk: 'moderate', mold_risk_label: 'Elevated Humidity', recommendation_label: 'Consider airing out soon' };
                 return { temp, humidity: hum, dew_point: dp, mold_risk: 'low', mold_risk_label: 'Optimal', recommendation_label: 'Indoor climate is optimal' };
             };
 
@@ -1116,7 +1117,7 @@
                     open_window: { icon: '🪟', name: 'Open Window Detection', enabled: true, description: 'Detects sudden temperature drops and pauses heating automatically.', config: { default_open_duration: 30 } },
                     away_mode: { icon: '🚶', name: 'Home / Away Mode', enabled: true, description: 'Eco setback when nobody is home.', config: { away_temp: 16.0 } },
                     valve_exercise: { icon: '🚿', name: 'Valve Exercise (Summer Flush)', enabled: true, description: 'Periodically cycles idle radiator valves to prevent sticking.', config: {} },
-                    air_comfort: { icon: '💧', name: 'Air Comfort & Mold Risk', enabled: true, description: 'Monitors room humidity, dew point and mold risk thresholds.', config: {} },
+                    air_comfort: { icon: '💧', name: 'Air Comfort & Mold Risk', enabled: true, description: 'Monitors room humidity, dew point and mold risk thresholds.', config: { mold_risk_humidity: 70 } },
                     care_protect: { icon: '🛡️', name: 'Care & Protect Diagnostics', enabled: true, description: 'Flags stuck valves, low batteries, or stalled heating.', config: {} }
                 },
                 cloudSync: {
@@ -1149,7 +1150,7 @@
                 if (p === '/setup/status') return jsonResp({ status: 'ready', message: 'Test Mode Active', logs: [] });
                 if (p === '/status') {
                     return jsonResp({
-                        version: '2.0.0-test',
+                        version: '2.1.1-test',
                         cloud_api: {
                             authenticated: true,
                             authentication_required: false,
@@ -1273,10 +1274,18 @@
                 }
                 if ((m = p.match(/^\/api\/skills\/([^/]+)\/toggle$/))) {
                     if (mockState.skills[m[1]]) mockState.skills[m[1]].enabled = !!body.enabled;
+                    if (m[1] === 'air_comfort') {
+                        const thr = Number(mockState.skills.air_comfort.config.mold_risk_humidity || 70);
+                        mockState.zones.forEach(z => { z.air_comfort = body.enabled ? evalAir(z.state.cur_temp_c, z.state.hum_perc, thr) : null; });
+                    }
                     return jsonResp({ ok: true });
                 }
                 if ((m = p.match(/^\/api\/skills\/([^/]+)\/config$/))) {
                     if (mockState.skills[m[1]]) Object.assign(mockState.skills[m[1]].config, body.config || {});
+                    if (m[1] === 'air_comfort' && mockState.skills.air_comfort.enabled) {
+                        const thr = Number(mockState.skills.air_comfort.config.mold_risk_humidity || 70);
+                        mockState.zones.forEach(z => { z.air_comfort = evalAir(z.state.cur_temp_c, z.state.hum_perc, thr); });
+                    }
                     return jsonResp({ ok: true });
                 }
                 if (p === '/api/skills/away') {
@@ -2123,7 +2132,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.1', 'Menu & System Controls', () => openMenuSheet());
+            openSheet('menu', 'Tado Local v2.1.1', 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = `
                 ${isDemoMode ? `
@@ -2902,7 +2911,7 @@
                         <div class="sheet-row">
                             <div>
                                 <div style="font-weight:700;">🪟 Open Window &amp; Air Comfort</div>
-                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Humidity ${st.hum_perc !== null && st.hum_perc !== undefined ? st.hum_perc + '%' : '--'} · Dew point ${dp !== null ? dp + '°' : '--'} · ${escapeHtml(ac.mold_risk_label || 'OK')}</div>
+                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Humidity ${st.hum_perc !== null && st.hum_perc !== undefined ? st.hum_perc + '%' : '--'} · Dew point ${dp !== null ? dp + '°' : '--'} · ${zone.air_comfort ? escapeHtml(ac.mold_risk_label || 'OK') : 'Air Comfort disabled'}</div>
                             </div>
                             <select id="room-win-timeout" class="m3-select m3-input-sm" onchange="saveRoomWindowTimeout(${zone.zone_id}, this.value)">
                                 ${[5, 10, 15, 20, 30, 45, 60].map(m => `<option value="${m}" ${(zone.window_open_time || 30)===m?'selected':''}>${m} min</option>`).join('')}
@@ -3092,6 +3101,17 @@
                             </div>
                             ${activeCnt > 0 ? `<div style="font-size:12px;color:var(--m3-warning);">⚠️ ${activeCnt} room(s) currently paused due to open window.</div>` : ''}
                         `;
+                    } else if (k === 'air_comfort') {
+                        const cfg = s.config || {};
+                        const thr = Number(cfg.mold_risk_humidity || 70);
+                        extra = `
+                            <div class="sheet-row">
+                                <span>High Mold Risk Humidity</span>
+                                <select class="m3-select m3-input-sm" onchange="updateSkillConfigParam('${k}', 'mold_risk_humidity', parseFloat(this.value))">
+                                    ${[60,65,70,75,80].map(h => `<option value="${h}" ${thr===h?'selected':''}>${h}%</option>`).join('')}
+                                </select>
+                            </div>
+                        `;
                     } else if (k === 'care_protect') {
                         const anomalies = diagRes.anomalies || [];
                         extra = anomalies.length
@@ -3127,7 +3147,10 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ enabled })
                 });
-                if (res.ok) showSuccess(`Skill ${skillId} ${enabled ? 'enabled' : 'disabled'}`);
+                if (res.ok) {
+                    showSuccess(`Skill ${skillId} ${enabled ? 'enabled' : 'disabled'}`);
+                    await loadZones();
+                }
             } catch (e) { showError(e.message); }
         }
 
@@ -3138,7 +3161,10 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ config: { [key]: value } })
                 });
-                if (res.ok) showSuccess('Skill configuration updated');
+                if (res.ok) {
+                    showSuccess('Skill configuration updated');
+                    await loadZones();
+                }
             } catch (e) { showError(e.message); }
         }
 

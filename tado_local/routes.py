@@ -813,7 +813,12 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             sched_blocks_count = int(zone_sched.get('block_count', 0)) if isinstance(zone_sched, dict) else 0
 
             air_comfort = None
-            if skills and hasattr(skills, 'evaluate_zone_air_comfort'):
+            air_enabled = (
+                skills is not None
+                and hasattr(skills, 'is_skill_enabled')
+                and skills.is_skill_enabled('air_comfort')
+            )
+            if air_enabled and hasattr(skills, 'evaluate_zone_air_comfort'):
                 try:
                     air_comfort = skills.evaluate_zone_air_comfort(
                         state_summary.get('cur_temp_c'),

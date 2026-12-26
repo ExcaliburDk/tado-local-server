@@ -1207,8 +1207,17 @@ class SkillsManager:
 
     def evaluate_zone_air_comfort(
         self, temp: Optional[float], humidity: Optional[float]
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
         """Compute comprehensive air comfort, dew point, and mold risk."""
+        skill = self.get_skill(SKILL_AIR_COMFORT)
+        if skill and not skill.get("enabled", True):
+            return None
+
+        config = skill.get("config", {}) if skill else {}
+        mold_threshold = float(config.get("mold_risk_humidity", 70.0))
+        dry_threshold = float(config.get("dry_air_humidity", 30.0))
+        elevated_threshold = max(dry_threshold + 10.0, mold_threshold - 10.0)
+
         dew_point = self.calculate_dew_point(temp, humidity)
 
         if temp is None or humidity is None:
@@ -1223,18 +1232,18 @@ class SkillsManager:
                 "comfort_level": "unknown",
             }
 
-        # Mold risk calculation based on humidity
-        if humidity >= 70.0:
+        # Mold risk calculation based on configured humidity thresholds
+        if humidity >= mold_threshold:
             mold_risk = "high"
             mold_risk_label = "High Mold Risk"
             recommendation = "ventilate"
             recommendation_label = "Open window to reduce humidity"
-        elif humidity >= 60.0:
+        elif humidity >= elevated_threshold:
             mold_risk = "moderate"
             mold_risk_label = "Elevated Humidity"
             recommendation = "ventilate_soon"
             recommendation_label = "Consider airing out soon"
-        elif humidity < 30.0:
+        elif humidity < dry_threshold:
             mold_risk = "low"
             mold_risk_label = "Dry Air"
             recommendation = "too_dry"
@@ -1248,7 +1257,7 @@ class SkillsManager:
         # General comfort level
         if humidity > 75:
             comfort_level = "humid"
-        elif humidity < 30:
+        elif humidity < dry_threshold:
             comfort_level = "dry"
         elif 20 <= temp <= 23 and 40 <= humidity <= 60:
             comfort_level = "perfect"
@@ -1267,8 +1276,10 @@ class SkillsManager:
         }
 
     def get_all_air_comfort(self) -> Dict[int, Dict[str, Any]]:
-        """Get air comfort metrics for all zones."""
+        """Get air comfort metrics for all zones (empty when skill is disabled)."""
         results = {}
+        if not self.is_skill_enabled(SKILL_AIR_COMFORT):
+            return results
         if not self.api or not self.api.state_manager:
             return results
 
@@ -1278,6 +1289,8 @@ class SkillsManager:
             temp = cur_state.get("current_temperature")
             hum = cur_state.get("humidity")
             eval_data = self.evaluate_zone_air_comfort(temp, hum)
+            if eval_data is None:
+                continue
             eval_data["zone_id"] = zone_id
             eval_data["zone_name"] = zinfo.get("name", f"Zone {zone_id}")
             results[zone_id] = eval_data

@@ -159,6 +159,16 @@ class TestSkillsManager:
         res_dry = mgr.evaluate_zone_air_comfort(temp=22.0, humidity=25.0)
         assert res_dry["recommendation"] == "too_dry"
 
+        # Custom mold_risk_humidity threshold respected
+        mgr.update_skill_config(SKILL_AIR_COMFORT, {"mold_risk_humidity": 75.0})
+        res_custom = mgr.evaluate_zone_air_comfort(temp=21.0, humidity=73.0)
+        assert res_custom is not None
+        assert res_custom["mold_risk"] == "moderate"
+
+        # Disabled skill suppresses air comfort evaluation
+        mgr.set_skill_enabled(SKILL_AIR_COMFORT, False)
+        assert mgr.evaluate_zone_air_comfort(temp=20.0, humidity=80.0) is None
+
     def test_care_and_protect_diagnostics(self, skills_db, mock_api):
         mgr = SkillsManager(skills_db, api=mock_api)
 
