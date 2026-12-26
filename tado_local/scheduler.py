@@ -63,6 +63,155 @@ class LocalScheduler:
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS zone_manual_overrides (
+                zone_id INTEGER PRIMARY KEY,
+                override_type TEXT NOT NULL DEFAULT 'boost',
+                target_temperature REAL NOT NULL,
+                heating_mode INTEGER NOT NULL DEFAULT 1,
+                expires_at TIMESTAMP,
+                block_key_at_start TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        return conn
+
+    def _active_block_signature(self, zone_id: int, now: Optional[datetime.datetime] = None) -> str:
+        """Return stable signature string for the currently active schedule block."""
+        blk = self.get_active_block(zone_id, now=now)
+        if not blk:
+            return ""
+        return f"{blk['day_of_week']}:{blk['start_time']}:{blk['target_temperature']}"
+
+    def _format_override_row(
+        self, row: sqlite3.Row, now: datetime.datetime
+    ) -> Optional[Dict[str, Any]]:
+        """Format and validate a zone_manual_overrides row; returns None if expired."""
+        exp_str = row["expires_at"]
+        rem_secs = None
+        if exp_str:
+            try:
+                exp_dt = datetime.datetime.fromisoformat(exp_str)
+            except ValueError:
+                return None
+            if now >= exp_dt:
+                return None
+            rem_secs = max(1, int((exp_dt - now).total_seconds()))
+
+        if row["override_type"] == "until_next_block":
+            cur_sig = self._active_block_signature(row["zone_id"], now=now)
+            if cur_sig != (row["block_key_at_start"] or ""):
+                return None
+
+        return {
+            "zone_id": row["zone_id"],
+            "active": True,
+            "override_type": row["override_type"],
+            "target_temperature": float(row["target_temperature"]),
+            "heating_mode": int(row["heating_mode"]),
+            "expires_at": exp_str,
+            "remaining_seconds": rem_secs,
+        }
+
+    def set_manual_override(
+        self,
+        zone_id: int,
+        target_temperature: float,
+        heating_mode: int = 1,
+        override_type: str = "boost",
+        duration_minutes: Optional[int] = None,
+        now: Optional[datetime.datetime] = None,
+    ) -> Dict[str, Any]:
+        """Record a timed boost, until-next-block, or persistent manual override for a zone."""
+        if now is None:
+            now = datetime.datetime.now()
+        exp_str = None
+        if duration_minutes is not None and duration_minutes > 0:
+            exp_dt = now + datetime.timedelta(minutes=int(duration_minutes))
+            exp_str = exp_dt.isoformat(timespec="seconds")
+        block_sig = self._active_block_signature(zone_id, now=now) if override_type == "until_next_block" else None
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_manual_overrides
+                    (zone_id, override_type, target_temperature, heating_mode, expires_at, block_key_at_start)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    override_type = excluded.override_type,
+                    target_temperature = excluded.target_temperature,
+                    heating_mode = excluded.heating_mode,
+                    expires_at = excluded.expires_at,
+                    block_key_at_start = excluded.block_key_at_start,
+                    created_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, override_type, float(target_temperature), int(heating_mode), exp_str, block_sig),
+            )
+            conn.commit()
+            cur = conn.execute("SELECT * FROM zone_manual_overrides WHERE zone_id = ?", (zone_id,))
+            row = cur.fetchone()
+            return self._format_override_row(row, now) if row else {"zone_id": zone_id, "active": False}
+        finally:
+            conn.close()
+
+    def clear_manual_override(self, zone_id: int) -> bool:
+        """Remove any manual/boost override for a zone."""
+        conn = self._get_connection()
+        try:
+            cur = conn.execute("DELETE FROM zone_manual_overrides WHERE zone_id = ?", (zone_id,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def get_manual_override(
+        self, zone_id: int, now: Optional[datetime.datetime] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return active override for a zone, auto-clearing and returning None if expired."""
+        if now is None:
+            now = datetime.datetime.now()
+        conn = self._get_connection()
+        try:
+            cur = conn.execute("SELECT * FROM zone_manual_overrides WHERE zone_id = ?", (zone_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            formatted = self._format_override_row(row, now)
+            if formatted is None:
+                conn.execute("DELETE FROM zone_manual_overrides WHERE zone_id = ?", (zone_id,))
+                conn.commit()
+                self.last_applied_block.pop(zone_id, None)
+            return formatted
+        finally:
+            conn.close()
+
+    def get_all_manual_overrides(
+        self, now: Optional[datetime.datetime] = None
+    ) -> Dict[int, Dict[str, Any]]:
+        """Return active manual/boost overrides keyed by zone_id (pruning expired entries)."""
+        if now is None:
+            now = datetime.datetime.now()
+        conn = self._get_connection()
+        results: Dict[int, Dict[str, Any]] = {}
+        expired_ids: List[int] = []
+        try:
+            for row in conn.execute("SELECT * FROM zone_manual_overrides").fetchall():
+                formatted = self._format_override_row(row, now)
+                if formatted is None:
+                    expired_ids.append(row["zone_id"])
+                    self.last_applied_block.pop(row["zone_id"], None)
+                else:
+                    results[row["zone_id"]] = formatted
+            if expired_ids:
+                conn.executemany(
+                    "DELETE FROM zone_manual_overrides WHERE zone_id = ?",
+                    [(zid,) for zid in expired_ids],
+                )
+                conn.commit()
+            return results
+        finally:
+            conn.close()
         return conn
 
     def get_zone_schedule(self, zone_id: int) -> Dict[str, Any]:
@@ -405,6 +554,12 @@ class LocalScheduler:
             if hasattr(skills, "valve_exercise_active") and isinstance(skills.valve_exercise_active, dict):
                 if zone_id in skills.valve_exercise_active:
                     return None
+
+        # Respect active Boost / timed / until_next_block / manual overrides
+        if self.get_manual_override(zone_id, now=now) is not None:
+            return None
+
+        if skills:
 
             # Check Early Start if next block is approaching
             if hasattr(skills, "check_early_start"):

@@ -530,8 +530,49 @@
             color: var(--m3-on-surface-variant);
         }
         .room-hint.heating { color: var(--m3-heat); font-weight: 600; }
+        .room-hint.maintaining { color: var(--m3-success); font-weight: 600; }
+        .room-hint.boost { color: var(--m3-primary); font-weight: 600; }
         .room-hint.tado { color: var(--m3-tado); font-weight: 600; }
         .room-hint.alert { color: var(--m3-danger); font-weight: 600; }
+
+        /* 24-Hour Colored Schedule Timeline */
+        .timeline-24h {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            width: 100%;
+        }
+        .timeline-track {
+            display: flex;
+            width: 100%;
+            height: 22px;
+            border-radius: 9999px;
+            overflow: hidden;
+            background: var(--m3-surface-container);
+            border: 1px solid var(--m3-outline-variant);
+        }
+        .timeline-seg {
+            height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 10.5px;
+            font-weight: 700;
+            color: #ffffff;
+            text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+            overflow: hidden;
+            white-space: nowrap;
+            border-right: 1px solid rgba(255, 255, 255, 0.25);
+        }
+        .timeline-seg:last-child { border-right: none; }
+        .timeline-axis {
+            display: flex;
+            justify-content: space-between;
+            font-size: 10px;
+            font-variant-numeric: tabular-nums;
+            color: var(--m3-on-surface-variant);
+            padding: 0 2px;
+        }
 
         .pill-row-right {
             display: flex;
@@ -1039,20 +1080,30 @@
                 return pts;
             };
 
+            const evalAir = (temp, hum) => {
+                if (temp === null || temp === undefined || hum === null || hum === undefined) return { mold_risk: 'unknown', mold_risk_label: 'Unknown' };
+                const a = 17.27, b = 237.7;
+                const alpha = ((a * temp) / (b + temp)) + Math.log(hum / 100.0);
+                const dp = Math.round(((b * alpha) / (a - alpha)) * 10) / 10;
+                if (hum >= 70) return { temp, humidity: hum, dew_point: dp, mold_risk: 'high', mold_risk_label: 'High Mold Risk', recommendation_label: 'Open window to reduce humidity' };
+                if (hum >= 60) return { temp, humidity: hum, dew_point: dp, mold_risk: 'moderate', mold_risk_label: 'Elevated Humidity', recommendation_label: 'Consider airing out soon' };
+                return { temp, humidity: hum, dew_point: dp, mold_risk: 'low', mold_risk_label: 'Optimal', recommendation_label: 'Indoor climate is optimal' };
+            };
+
             const mockState = {
                 away: { is_away: false, away_temp: 16.0 },
                 zones: [
-                    { zone_id: 1, name: 'Living Room', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 20.6, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 45, estimated_valve_position: 42, cloud_valve_position: 44, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.8, minutes_per_degree: 33, sample_count: 18, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false } },
-                    { zone_id: 2, name: 'Office', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 20.4, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 46, estimated_valve_position: 55, cloud_valve_position: 56, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.4, minutes_per_degree: 43, sample_count: 14, max_preheat_minutes: 180, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 2, is_exercising: false } },
-                    { zone_id: 3, name: 'Bedroom', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 15, state: { cur_temp_c: 18.4, target_temp_c: 18.0, mode: 1, cur_heating: 0, hum_perc: 52, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.2, minutes_per_degree: 50, sample_count: 9, max_preheat_minutes: 180, adaptive_enabled: true }, valve_exercise: { days_inactive: 2, exercise_count: 2, is_exercising: false } },
-                    { zone_id: 4, name: 'Kitchen', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 21.0, target_temp_c: 21.0, mode: 1, cur_heating: 0, hum_perc: 48, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 2.0, minutes_per_degree: 30, sample_count: 16, max_preheat_minutes: 90, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false } },
-                    { zone_id: 5, name: 'Kids Room', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 19.3, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 49, estimated_valve_position: 68, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 0.9, minutes_per_degree: 67, sample_count: 11, max_preheat_minutes: 240, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false } },
-                    { zone_id: 6, name: 'Bathroom', zone_type: 'HEATING', local_schedule_enabled: false, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 22.3, target_temp_c: 22.0, mode: 1, cur_heating: 0, hum_perc: 61, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.7, minutes_per_degree: 35, sample_count: 6, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 3, exercise_count: 0, is_exercising: false } },
-                    { zone_id: 7, name: 'Entrance', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 15, state: { cur_temp_c: 18.8, target_temp_c: 18.0, mode: 1, cur_heating: 0, hum_perc: 47, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.3, minutes_per_degree: 46, sample_count: 5, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 4, exercise_count: 1, is_exercising: false } }
+                    { zone_id: 1, name: 'Living Room', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 20.6, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 45, estimated_valve_position: 42, cloud_valve_position: 44, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.8, minutes_per_degree: 33, sample_count: 18, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false }, heating_stats: { today_minutes: 145, last_24h_minutes: 210, week_minutes: 980 }, limits: { zone_id: 1, min_temp: 16.0, max_temp: 24.0, child_lock: false }, manual_override: null },
+                    { zone_id: 2, name: 'Office', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 21.2, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 46, estimated_valve_position: 20, cloud_valve_position: 32, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.4, minutes_per_degree: 43, sample_count: 14, max_preheat_minutes: 180, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 2, is_exercising: false }, heating_stats: { today_minutes: 112, last_24h_minutes: 185, week_minutes: 840 }, limits: { zone_id: 2, min_temp: null, max_temp: null, child_lock: false }, manual_override: null },
+                    { zone_id: 3, name: 'Bedroom', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 15, state: { cur_temp_c: 18.4, target_temp_c: 18.0, mode: 1, cur_heating: 0, hum_perc: 52, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.2, minutes_per_degree: 50, sample_count: 9, max_preheat_minutes: 180, adaptive_enabled: true }, valve_exercise: { days_inactive: 2, exercise_count: 2, is_exercising: false }, heating_stats: { today_minutes: 45, last_24h_minutes: 95, week_minutes: 420 }, limits: { zone_id: 3, min_temp: 16.0, max_temp: 21.0, child_lock: false }, manual_override: null },
+                    { zone_id: 4, name: 'Kitchen', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 21.0, target_temp_c: 21.0, mode: 1, cur_heating: 0, hum_perc: 48, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 2.0, minutes_per_degree: 30, sample_count: 16, max_preheat_minutes: 90, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false }, heating_stats: { today_minutes: 80, last_24h_minutes: 130, week_minutes: 620 }, limits: { zone_id: 4, min_temp: null, max_temp: null, child_lock: false }, manual_override: null },
+                    { zone_id: 5, name: 'Kids Room', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 19.3, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 49, estimated_valve_position: 68, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 0.9, minutes_per_degree: 67, sample_count: 11, max_preheat_minutes: 240, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false }, heating_stats: { today_minutes: 165, last_24h_minutes: 240, week_minutes: 1120 }, limits: { zone_id: 5, min_temp: 17.0, max_temp: 22.0, child_lock: true }, manual_override: null },
+                    { zone_id: 6, name: 'Bathroom', zone_type: 'HEATING', local_schedule_enabled: false, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 22.3, target_temp_c: 22.0, mode: 1, cur_heating: 0, hum_perc: 72, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.7, minutes_per_degree: 35, sample_count: 6, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 3, exercise_count: 0, is_exercising: false }, heating_stats: { today_minutes: 60, last_24h_minutes: 105, week_minutes: 510 }, limits: { zone_id: 6, min_temp: null, max_temp: null, child_lock: false }, manual_override: null },
+                    { zone_id: 7, name: 'Entrance', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 15, state: { cur_temp_c: 18.8, target_temp_c: 18.0, mode: 1, cur_heating: 0, hum_perc: 47, estimated_valve_position: 0, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.3, minutes_per_degree: 46, sample_count: 5, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 4, exercise_count: 1, is_exercising: false }, heating_stats: { today_minutes: 55, last_24h_minutes: 90, week_minutes: 405 }, limits: { zone_id: 7, min_temp: null, max_temp: null, child_lock: false }, manual_override: null }
                 ],
                 devices: [
                     { device_id: 101, zone_id: 1, serial_number: 'VA02000001', model: 'VA02', firmware_version: '95.1', is_zone_leader: true, state: { estimated_valve_position: 42, battery_low: false } },
-                    { device_id: 102, zone_id: 2, serial_number: 'VA02000002', model: 'VA02', firmware_version: '95.1', is_zone_leader: true, state: { estimated_valve_position: 55, battery_low: false } },
+                    { device_id: 102, zone_id: 2, serial_number: 'VA02000002', model: 'VA02', firmware_version: '95.1', is_zone_leader: true, state: { estimated_valve_position: 20, battery_low: false } },
                     { device_id: 103, zone_id: 5, serial_number: 'VA02000005', model: 'VA02', firmware_version: '95.1', is_zone_leader: true, state: { estimated_valve_position: 68, battery_low: false } }
                 ],
                 schedules: {},
@@ -1061,7 +1112,7 @@
                     open_window: { icon: '🪟', name: 'Open Window Detection', enabled: true, description: 'Detects sudden temperature drops and pauses heating automatically.', config: { default_open_duration: 30 } },
                     away_mode: { icon: '🚶', name: 'Home / Away Mode', enabled: true, description: 'Eco setback when nobody is home.', config: { away_temp: 16.0 } },
                     valve_exercise: { icon: '🚿', name: 'Valve Exercise (Summer Flush)', enabled: true, description: 'Periodically cycles idle radiator valves to prevent sticking.', config: {} },
-                    air_comfort: { icon: '💧', name: 'Air Comfort Insights', enabled: true, description: 'Monitors room humidity and dew point.', config: {} },
+                    air_comfort: { icon: '💧', name: 'Air Comfort & Mold Risk', enabled: true, description: 'Monitors room humidity, dew point and mold risk thresholds.', config: {} },
                     care_protect: { icon: '🛡️', name: 'Care & Protect Diagnostics', enabled: true, description: 'Flags stuck valves, low batteries, or stalled heating.', config: {} }
                 },
                 cloudSync: {
@@ -1071,8 +1122,16 @@
                 }
             };
             mockState.zones.forEach(z => {
+                z.air_comfort = evalAir(z.state.cur_temp_c, z.state.hum_perc);
                 mockState.schedules[z.zone_id] = { enabled: z.local_schedule_enabled, blocks: buildDefaultBlocks() };
             });
+
+            const clampMock = (z, t) => {
+                const l = z.limits || {};
+                if (l.min_temp !== null && l.min_temp !== undefined && t < l.min_temp) return l.min_temp;
+                if (l.max_temp !== null && l.max_temp !== undefined && t > l.max_temp) return l.max_temp;
+                return t;
+            };
 
             window.EventSource = function() { return { close() {}, onmessage: null, onerror: null }; };
             const jsonResp = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
@@ -1121,16 +1180,65 @@
                     }
                     return jsonResp(mockState.schedules[zid]);
                 }
+                if (p === '/zones/boost') {
+                    mockState.zones.forEach(z => {
+                        const tgt = clampMock(z, body.temperature || 25.0);
+                        z.state.target_temp_c = tgt;
+                        z.state.mode = 1;
+                        z.state.cur_heating = 1;
+                        z.manual_override = { zone_id: z.zone_id, active: true, override_type: body.until_next_block ? 'until_next_block' : 'boost', target_temperature: tgt, remaining_seconds: body.until_next_block ? null : (body.duration_minutes || 30) * 60 };
+                    });
+                    return jsonResp({ ok: true, boosted_count: mockState.zones.length });
+                }
+                if (p === '/zones/override/cancel') {
+                    mockState.zones.forEach(z => { z.manual_override = null; z.state.target_temp_c = 21.0; z.state.cur_heating = z.state.cur_temp_c < 21.0 ? 1 : 0; });
+                    return jsonResp({ ok: true });
+                }
+                if ((m = p.match(/^\/zones\/(\d+)\/boost$/))) {
+                    const z = mockState.zones.find(x => x.zone_id === Number(m[1]));
+                    if (z) {
+                        const tgt = clampMock(z, body.temperature || 25.0);
+                        z.state.target_temp_c = tgt;
+                        z.state.mode = 1;
+                        z.state.cur_heating = 1;
+                        z.manual_override = { zone_id: z.zone_id, active: true, override_type: body.until_next_block ? 'until_next_block' : 'boost', target_temperature: tgt, remaining_seconds: body.until_next_block ? null : (body.duration_minutes || 30) * 60 };
+                    }
+                    return jsonResp({ ok: true, override: z ? z.manual_override : null });
+                }
+                if ((m = p.match(/^\/zones\/(\d+)\/override\/cancel$/))) {
+                    const z = mockState.zones.find(x => x.zone_id === Number(m[1]));
+                    if (z) { z.manual_override = null; z.state.target_temp_c = 21.0; z.state.cur_heating = z.state.cur_temp_c < 21.0 ? 1 : 0; }
+                    return jsonResp({ ok: true, cleared: true });
+                }
+                if ((m = p.match(/^\/zones\/(\d+)\/limits$/))) {
+                    const z = mockState.zones.find(x => x.zone_id === Number(m[1]));
+                    if (z && method === 'POST') {
+                        z.limits = {
+                            zone_id: z.zone_id,
+                            min_temp: body.clear_min ? null : (body.min_temp ?? z.limits.min_temp),
+                            max_temp: body.clear_max ? null : (body.max_temp ?? z.limits.max_temp),
+                            child_lock: body.child_lock !== undefined ? !!body.child_lock : z.limits.child_lock
+                        };
+                        z.state.target_temp_c = clampMock(z, z.state.target_temp_c);
+                    }
+                    return jsonResp(z ? z.limits : {});
+                }
                 if ((m = p.match(/^\/zones\/(\d+)\/set$/))) {
                     const z = mockState.zones.find(x => x.zone_id === Number(m[1]));
                     if (z) {
                         const t = parseFloat(u.searchParams.get('temperature'));
                         const hm = parseInt(u.searchParams.get('heating_mode') || '1', 10);
+                        const dur = parseInt(u.searchParams.get('duration_minutes') || '0', 10);
+                        const unb = u.searchParams.get('until_next_block') === 'true';
                         if (t === 0) { z.state.mode = 0; z.state.cur_heating = 0; }
                         else {
                             z.state.mode = hm;
-                            if (t > 0) z.state.target_temp_c = t;
+                            if (t > 0) z.state.target_temp_c = clampMock(z, t);
                             z.state.cur_heating = (z.state.target_temp_c > z.state.cur_temp_c) ? 1 : 0;
+                            if (t === -1) z.manual_override = null;
+                            else if (unb || dur > 0) {
+                                z.manual_override = { zone_id: z.zone_id, active: true, override_type: unb ? 'until_next_block' : 'timed', target_temperature: z.state.target_temp_c, remaining_seconds: unb ? null : dur * 60 };
+                            }
                         }
                     }
                     return jsonResp({ ok: true });
@@ -1539,6 +1647,8 @@
                 else dotClass += zone.local_schedule_enabled ? 'dot-local' : 'dot-tado';
 
                 // Single clean contextual hint when collapsed (no clutter!)
+                const ac = zone.air_comfort || {};
+                const ov = zone.manual_override;
                 let hintHtml = '';
                 if (zone.open_window_active) {
                     const mins = zone.open_window_remaining ? ` (${Math.ceil(zone.open_window_remaining / 60)}m)` : '';
@@ -1547,10 +1657,19 @@
                     hintHtml = `<div class="room-hint" style="color:var(--m3-local);font-weight:600;">🚿 Valve flush active</div>`;
                 } else if (mode === 0) {
                     hintHtml = `<div class="room-hint">Off</div>`;
+                } else if (ov && ov.active) {
+                    const ovLbl = ov.override_type === 'until_next_block' ? 'until next block' : (ov.remaining_seconds ? `${formatRemaining(ov.remaining_seconds)} left` : 'manual');
+                    hintHtml = `<div class="room-hint boost">🚀 ${ov.override_type === 'boost' ? 'Boost' : 'Override'} ${Number(ov.target_temperature).toFixed(1)}° (${ovLbl})</div>`;
                 } else if (curHeat === 1) {
-                    hintHtml = `<div class="room-hint heating">Heating to ${Number(target).toFixed(1)}°</div>`;
+                    if (temp !== null && temp !== undefined && temp >= target) {
+                        hintHtml = `<div class="room-hint maintaining">Maintaining ${Number(target).toFixed(1)}°${estValve ? ` · ${estValve}%` : ''}</div>`;
+                    } else {
+                        hintHtml = `<div class="room-hint heating">Heating to ${Number(target).toFixed(1)}°</div>`;
+                    }
                 } else if (curHeat === 2) {
                     hintHtml = `<div class="room-hint" style="color:var(--m3-cool);font-weight:600;">Cooling to ${Number(target).toFixed(1)}°</div>`;
+                } else if (ac.mold_risk === 'high') {
+                    hintHtml = `<div class="room-hint alert">⚠️ High mold risk (${hum}%)</div>`;
                 } else if (!zone.local_schedule_enabled) {
                     hintHtml = `<div class="room-hint tado">Tado Server</div>`;
                 } else if (st.battery_low) {
@@ -1562,14 +1681,19 @@
                 let expandedHtml = '';
                 if (isExpanded) {
                     const tp = zone.thermal_profile || { heating_rate_c_per_hour: 1.5, max_preheat_minutes: 120, sample_count: 0 };
+                    const hs = zone.heating_stats || { today_minutes: 0, last_24h_minutes: 0, week_minutes: 0 };
+                    const lim = zone.limits || {};
                     const cachedSched = zoneScheduleCache[zone.zone_id];
                     const hasDraftChange = draftTargetByZone[zone.zone_id] !== undefined && Number(draftTargetByZone[zone.zone_id]) !== Number(target);
                     const valveTxt = (estValve !== null && estValve !== undefined && (zone.zone_type || 'HEATING') === 'HEATING')
                         ? `🔧 Valve ${estValve}%${cloudValve !== null && cloudValve !== undefined ? ` (Cloud ${cloudValve}%)` : ''}`
                         : '';
                     const humTxt = (hum !== null && hum !== undefined) ? `💧 ${hum}%` : '';
+                    const limTxt = (lim.min_temp !== null && lim.min_temp !== undefined) || (lim.max_temp !== null && lim.max_temp !== undefined)
+                        ? `🛡️ ${lim.min_temp ?? '5'}°–${lim.max_temp ?? '30'}°`
+                        : '';
 
-                    // Inline schedule preview
+                    // Inline schedule preview + 24h visual timeline
                     let schedPreviewHtml = `<div class="sched-preview-box"><div style="font-size:12px; color:var(--m3-on-surface-variant);">Loading schedule…</div></div>`;
                     if (cachedSched) {
                         const blocks = cachedSched.blocks || [];
@@ -1611,6 +1735,7 @@
                                         </div>
                                         <span style="color:var(--m3-on-surface-variant);">${blocks.length} blocks</span>
                                     </div>
+                                    ${renderScheduleTimelineBar(shownBlocks)}
                                     <div class="sched-pills-inline">
                                         ${shownBlocks.map(b => `<span class="sched-block-chip">${escapeHtml(b.start_time)} → <strong>${Number(b.target_temperature).toFixed(1)}°</strong></span>`).join('')}
                                     </div>
@@ -1628,6 +1753,19 @@
                                 </div>
                             ` : ''}
 
+                            ${ov && ov.active ? `
+                                <div class="migration-nudge" style="background:var(--m3-secondary-container); color:var(--m3-on-secondary-container);">
+                                    <span>🚀 Active ${ov.override_type === 'boost' ? 'Boost' : 'Override'}: <strong>${Number(ov.target_temperature).toFixed(1)}°</strong> (${ov.override_type === 'until_next_block' ? 'until next block' : (ov.remaining_seconds ? formatRemaining(ov.remaining_seconds) + ' remaining' : 'manual')})</span>
+                                    <button class="m3-btn-filled" style="padding:5px 12px;font-size:12px;" onclick="cancelZoneOverride(${zone.zone_id})">↺ Resume Schedule</button>
+                                </div>
+                            ` : ''}
+
+                            ${(ac.mold_risk === 'high' || ac.mold_risk === 'moderate') ? `
+                                <div class="${ac.mold_risk === 'high' ? 'alert-strip' : 'migration-nudge'}">
+                                    <span>${ac.mold_risk === 'high' ? '⚠️ High Mold Risk' : '💧 Elevated Humidity'} (${hum}% · Dew point ${ac.dew_point ?? '--'}°) — ${escapeHtml(ac.recommendation_label || 'Consider airing out')}</span>
+                                </div>
+                            ` : ''}
+
                             ${!zone.local_schedule_enabled ? `
                                 <div class="migration-nudge">
                                     <span><strong>${escapeHtml(zone.name)}</strong> is still controlled by Tado Server. Ready to move local?</span>
@@ -1635,18 +1773,25 @@
                                 </div>
                             ` : ''}
 
-                            <div class="expanded-panel">
+                            <div class="expanded-panel" style="display:flex; flex-direction:column; gap:10px;">
                                 <div class="temp-adjust-bar">
                                     <div>
-                                        <div style="font-size:12px; color:var(--m3-on-surface-variant);">Target Temperature · ${mode === 0 ? 'Off' : (zone.zone_type === 'AIR_CONDITIONING' && mode === 2 ? 'Cooling' : 'Heating')}</div>
+                                        <div style="font-size:12px; color:var(--m3-on-surface-variant);">Target Temperature · ${mode === 0 ? 'Off' : (zone.zone_type === 'AIR_CONDITIONING' && mode === 2 ? 'Cooling' : (curHeat === 1 && temp !== null && temp >= target ? 'Maintaining' : 'Heating'))}</div>
                                         <div style="font-size:24px; font-weight:500; font-variant-numeric:tabular-nums;">${Number(draftTarget).toFixed(1)} °C</div>
                                     </div>
-                                    <div class="temp-step-group">
+                                    <div class="temp-step-group" style="flex-wrap:wrap;">
                                         <button class="m3-circle-btn" onclick="stepDraftTarget(${zone.zone_id}, -0.5)" title="Decrease 0.5°C">−</button>
                                         <button class="m3-circle-btn primary" onclick="stepDraftTarget(${zone.zone_id}, 0.5)" title="Increase 0.5°C">+</button>
                                         ${hasDraftChange ? `<button class="m3-btn-filled" onclick="applyQuickTemp(${zone.zone_id})">Apply</button>` : ''}
                                         <button class="m3-btn-outlined" onclick="toggleQuickPower(${zone.zone_id}, ${mode === 0 ? 'true' : 'false'})">${mode === 0 ? 'Turn On' : 'Turn Off'}</button>
                                     </div>
+                                </div>
+                                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                                    <span style="font-size:11.5px; color:var(--m3-on-surface-variant);">Quick override:</span>
+                                    <button class="m3-chip" style="padding:4px 10px;" onclick="boostZoneNow(${zone.zone_id}, { temperature: 25, duration_minutes: 30 })">🚀 Boost 30m</button>
+                                    <button class="m3-chip" style="padding:4px 10px;" onclick="boostZoneNow(${zone.zone_id}, { temperature: 25, duration_minutes: 60 })">🚀 Boost 60m</button>
+                                    ${hasDraftChange ? `<button class="m3-chip active" style="padding:4px 10px;" onclick="applyQuickTemp(${zone.zone_id}, { untilNextBlock: true })">⏭️ ${Number(draftTarget).toFixed(1)}° until next block</button>` : ''}
+                                    ${hasDraftChange ? `<button class="m3-chip" style="padding:4px 10px;" onclick="applyQuickTemp(${zone.zone_id}, { durationMinutes: 60 })">⏱️ ${Number(draftTarget).toFixed(1)}° for 1h</button>` : ''}
                                 </div>
                             </div>
 
@@ -1655,8 +1800,9 @@
                                     <span class="source-tag ${zone.local_schedule_enabled ? 'local' : 'tado'}">${zone.local_schedule_enabled ? '🏠 Local Server' : '☁️ Tado Server'}</span>
                                     ${humTxt ? `<span>${humTxt}</span>` : ''}
                                     ${valveTxt ? `<span>${valveTxt}</span>` : ''}
+                                    ${limTxt ? `<span>${limTxt}</span>` : ''}
                                 </div>
-                                <span>⏱️ ${tp.heating_rate_c_per_hour} °C/h (Max ${tp.max_preheat_minutes}m)</span>
+                                <span>🔥 ${formatDurationMinutes(hs.today_minutes)} today · ⏱️ ${tp.heating_rate_c_per_hour} °C/h</span>
                             </div>
 
                             ${schedPreviewHtml}
@@ -1664,7 +1810,7 @@
                             <div class="row-actions-bar">
                                 <button class="m3-btn-tonal" onclick="openRoomSheet(${zone.zone_id}, 'schedule')">📅 Edit Schedule</button>
                                 <button class="m3-btn-tonal" onclick="openWizardFromZone(${zone.zone_id})">📋 Deploy to Rooms</button>
-                                <button class="m3-btn-outlined" onclick="openRoomSheet(${zone.zone_id}, 'skills')">⚙️ Skills &amp; History</button>
+                                <button class="m3-btn-outlined" onclick="openRoomSheet(${zone.zone_id}, 'skills')">⚙️ Limits &amp; Stats</button>
                                 <button class="m3-btn-outlined" onclick="identifyZone(${zone.zone_id}, this)">✨ Blink</button>
                             </div>
                         </div>
@@ -1692,6 +1838,63 @@
             }).join('');
         }
 
+        function formatDurationMinutes(mins) {
+            const m = Math.max(0, Math.round(mins || 0));
+            if (m < 60) return `${m}m`;
+            const h = Math.floor(m / 60);
+            const rem = m % 60;
+            return rem ? `${h}h ${rem}m` : `${h}h`;
+        }
+
+        function formatRemaining(sec) {
+            const mins = Math.max(1, Math.ceil((sec || 0) / 60));
+            return formatDurationMinutes(mins);
+        }
+
+        function tempToTimelineColor(temp) {
+            const t = Number(temp);
+            if (t <= 16.5) return '#3b82f6';
+            if (t <= 18.5) return '#1a658f';
+            if (t <= 20.0) return '#0d9488';
+            if (t <= 21.5) return '#d97706';
+            return '#d94e1f';
+        }
+
+        function renderScheduleTimelineBar(dayBlocks) {
+            if (!dayBlocks || dayBlocks.length === 0) return '';
+            const sorted = [...dayBlocks].sort((a, b) => a.start_time.localeCompare(b.start_time));
+            const toMin = (hhmm) => {
+                const [h, m] = String(hhmm).split(':').map(n => parseInt(n, 10) || 0);
+                return Math.max(0, Math.min(1440, h * 60 + m));
+            };
+            const segs = [];
+            const firstMin = toMin(sorted[0].start_time);
+            if (firstMin > 0) {
+                const carryTemp = sorted[sorted.length - 1].target_temperature;
+                segs.push({ start: 0, end: firstMin, temp: carryTemp, fromStr: '00:00', toStr: sorted[0].start_time });
+            }
+            for (let i = 0; i < sorted.length; i++) {
+                const s = toMin(sorted[i].start_time);
+                const e = (i + 1 < sorted.length) ? toMin(sorted[i + 1].start_time) : 1440;
+                const toStr = (i + 1 < sorted.length) ? sorted[i + 1].start_time : '24:00';
+                if (e > s) segs.push({ start: s, end: e, temp: sorted[i].target_temperature, fromStr: sorted[i].start_time, toStr });
+            }
+            return `
+                <div class="timeline-24h">
+                    <div class="timeline-track">
+                        ${segs.map(seg => {
+                            const pct = ((seg.end - seg.start) / 1440) * 100;
+                            const showTxt = pct >= 12;
+                            return `<div class="timeline-seg" style="width:${pct.toFixed(2)}%; background:${tempToTimelineColor(seg.temp)};" title="${seg.fromStr}–${seg.toStr} · ${Number(seg.temp).toFixed(1)}°C">${showTxt ? `${Number(seg.temp).toFixed(0)}°` : ''}</div>`;
+                        }).join('')}
+                    </div>
+                    <div class="timeline-axis">
+                        <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
+                    </div>
+                </div>
+            `;
+        }
+
         function setInlineSchedTab(zoneId, tab) {
             inlinePreviewTab[zoneId] = tab;
             renderZones();
@@ -1700,12 +1903,15 @@
         function stepDraftTarget(zoneId, delta) {
             const z = zones.find(x => x.zone_id === zoneId);
             if (!z) return;
+            const lim = z.limits || {};
+            const minB = (lim.min_temp !== null && lim.min_temp !== undefined) ? Number(lim.min_temp) : 5.0;
+            const maxB = (lim.max_temp !== null && lim.max_temp !== undefined) ? Number(lim.max_temp) : 30.0;
             const cur = draftTargetByZone[zoneId] !== undefined ? draftTargetByZone[zoneId] : ((z.state || {}).target_temp_c || 20.0);
-            draftTargetByZone[zoneId] = Math.max(5.0, Math.min(30.0, Math.round((Number(cur) + delta) * 2) / 2));
+            draftTargetByZone[zoneId] = Math.max(minB, Math.min(maxB, Math.round((Number(cur) + delta) * 2) / 2));
             renderZones();
         }
 
-        async function applyQuickTemp(zoneId) {
+        async function applyQuickTemp(zoneId, opts = {}) {
             const z = zones.find(x => x.zone_id === zoneId);
             if (!z) return;
             const target = draftTargetByZone[zoneId];
@@ -1713,15 +1919,95 @@
             const params = new URLSearchParams();
             params.append('temperature', target);
             params.append('heating_mode', (z.zone_type === 'AIR_CONDITIONING' && (z.state || {}).mode === 2) ? '2' : '1');
+            if (opts.untilNextBlock) params.append('until_next_block', 'true');
+            else if (opts.durationMinutes) params.append('duration_minutes', String(opts.durationMinutes));
             try {
                 const res = await fetch(`/zones/${zoneId}/set?${params}`, { method: 'POST' });
                 if (!res.ok) throw new Error('Failed updating temperature');
                 delete draftTargetByZone[zoneId];
-                showSuccess(`${z.name} set to ${target.toFixed(1)} °C`);
+                const extra = opts.untilNextBlock ? ' (until next block)' : (opts.durationMinutes ? ` (${opts.durationMinutes}m)` : '');
+                showSuccess(`${z.name} set to ${target.toFixed(1)} °C${extra}`);
                 await loadZones();
             } catch (e) {
                 showError('Error: ' + e.message);
             }
+        }
+
+        async function boostZoneNow(zoneId, { temperature = 25.0, duration_minutes = 30, until_next_block = false } = {}) {
+            const z = zones.find(x => x.zone_id === zoneId);
+            try {
+                const res = await fetch(`/zones/${zoneId}/boost`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ temperature, duration_minutes, until_next_block })
+                });
+                if (!res.ok) throw new Error('Boost failed');
+                delete draftTargetByZone[zoneId];
+                showSuccess(`🚀 Boost active on ${z ? z.name : 'room'} (${duration_minutes}m)`);
+                await loadZones();
+                if (activeSheetType === 'room' && activeSheetZoneId === zoneId) renderRoomSheetBody();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function boostAllHeating(minutes = 30) {
+            try {
+                const res = await fetch('/zones/boost', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ temperature: 25.0, duration_minutes: minutes })
+                });
+                if (!res.ok) throw new Error('Whole-house boost failed');
+                showSuccess(`🚀 Boosted all heating rooms for ${minutes} min`);
+                await loadZones();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function cancelZoneOverride(zoneId) {
+            try {
+                const res = await fetch(`/zones/${zoneId}/override/cancel`, { method: 'POST' });
+                if (!res.ok) throw new Error('Could not resume schedule');
+                showSuccess('Resumed local schedule');
+                await loadZones();
+                if (activeSheetType === 'room' && activeSheetZoneId === zoneId) renderRoomSheetBody();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function cancelAllZoneOverrides() {
+            try {
+                const res = await fetch('/zones/override/cancel', { method: 'POST' });
+                if (!res.ok) throw new Error('Could not resume all schedules');
+                showSuccess('All active boosts/overrides cancelled');
+                await loadZones();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function saveRoomLimits(zoneId) {
+            const minEl = document.getElementById('room-limit-min');
+            const maxEl = document.getElementById('room-limit-max');
+            const lockEl = document.getElementById('room-child-lock');
+            const payload = {
+                min_temp: minEl && minEl.value ? parseFloat(minEl.value) : null,
+                clear_min: !!(minEl && !minEl.value),
+                max_temp: maxEl && maxEl.value ? parseFloat(maxEl.value) : null,
+                clear_max: !!(maxEl && !maxEl.value),
+                child_lock: lockEl ? !!lockEl.checked : null
+            };
+            try {
+                const res = await fetch(`/zones/${zoneId}/limits`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) throw new Error(await res.text());
+                const data = await res.json();
+                await loadZones();
+                if (activeSheetType === 'room' && activeSheetZoneId === zoneId) renderRoomSheetBody();
+                if (data.cloud_child_lock_applied === false) {
+                    showSuccess('Limits saved locally (connect Cloud API for hardware child lock)');
+                } else {
+                    showSuccess('Saved temperature limits & lock');
+                }
+            } catch (e) { showError(e.message); }
         }
 
         async function toggleQuickPower(zoneId, turnOn) {
@@ -1797,6 +2083,14 @@
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openCloudSyncSheet()">
                         <span>☁️ Cloud Sync &amp; Daily API Budget</span><span>→</span>
                     </button>
+                </div>
+
+                <div class="sheet-section">
+                    <div style="font-size:12px; font-weight:700; color:var(--m3-on-surface-variant); text-transform:uppercase;">Whole-House Quick Actions</div>
+                    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                        <button class="m3-btn-tonal" onclick="boostAllHeating(30); closeSheet();">🚀 Boost All 30m (25°)</button>
+                        <button class="m3-btn-outlined" onclick="cancelAllZoneOverrides(); closeSheet();">↺ Resume All Schedules</button>
+                    </div>
                 </div>
 
                 <div class="sheet-section">
@@ -2005,6 +2299,8 @@
                     </div>
 
                     ${subBarHtml}
+
+                    ${renderScheduleTimelineBar(list)}
 
                     <div style="display:flex; justify-content:space-between; align-items:center;">
                         <span style="font-size:12px; color:var(--m3-on-surface-variant);">Time blocks (${list.length})</span>
@@ -2486,8 +2782,38 @@
             } else if (activeRoomTab === 'skills') {
                 const tp = zone.thermal_profile || { heating_rate_c_per_hour: 1.5, minutes_per_degree: 40, sample_count: 0, max_preheat_minutes: 120, adaptive_enabled: true };
                 const ve = zone.valve_exercise || { days_inactive: null, exercise_count: 0, is_exercising: false };
-                const dp = calculateDewPoint(st.cur_temp_c, st.hum_perc);
+                const lim = zone.limits || { min_temp: null, max_temp: null, child_lock: false };
+                const ac = zone.air_comfort || {};
+                const dp = ac.dew_point !== undefined ? ac.dew_point : calculateDewPoint(st.cur_temp_c, st.hum_perc);
                 tabContent = `
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">🛡️ Temperature Limits &amp; Child Lock</div>
+                        <div class="sheet-row">
+                            <span>Minimum allowed temp</span>
+                            <select id="room-limit-min" class="m3-select m3-input-sm" onchange="saveRoomLimits(${zone.zone_id})">
+                                <option value="">No limit</option>
+                                ${[12,14,15,16,17,18,19,20].map(t => `<option value="${t}" ${Number(lim.min_temp)===t?'selected':''}>${t}.0 °C</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="sheet-row">
+                            <span>Maximum allowed temp</span>
+                            <select id="room-limit-max" class="m3-select m3-input-sm" onchange="saveRoomLimits(${zone.zone_id})">
+                                <option value="">No limit</option>
+                                ${[19,20,21,22,23,24,25,26,28].map(t => `<option value="${t}" ${Number(lim.max_temp)===t?'selected':''}>${t}.0 °C</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="sheet-row">
+                            <div>
+                                <div>Hardware Child Lock</div>
+                                <div style="font-size:11px; color:var(--m3-on-surface-variant);">Locks physical knob changes via Tado Cloud.</div>
+                            </div>
+                            <label class="m3-switch">
+                                <input type="checkbox" id="room-child-lock" ${lim.child_lock ? 'checked' : ''} onchange="saveRoomLimits(${zone.zone_id})">
+                                <span class="m3-switch-track"></span>
+                            </label>
+                        </div>
+                    </div>
+
                     <div class="sheet-section">
                         <div class="sheet-row">
                             <div>
@@ -2514,8 +2840,8 @@
                     <div class="sheet-section">
                         <div class="sheet-row">
                             <div>
-                                <div style="font-weight:700;">🪟 Open Window Pause Duration</div>
-                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Air comfort: ${st.hum_perc !== null && st.hum_perc !== undefined ? st.hum_perc + '%' : '--'} · Dew point ${dp !== null ? dp + '°' : '--'}</div>
+                                <div style="font-weight:700;">🪟 Open Window &amp; Air Comfort</div>
+                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Humidity ${st.hum_perc !== null && st.hum_perc !== undefined ? st.hum_perc + '%' : '--'} · Dew point ${dp !== null ? dp + '°' : '--'} · ${escapeHtml(ac.mold_risk_label || 'OK')}</div>
                             </div>
                             <select id="room-win-timeout" class="m3-select m3-input-sm" onchange="saveRoomWindowTimeout(${zone.zone_id}, this.value)">
                                 ${[5, 10, 15, 20, 30, 45, 60].map(m => `<option value="${m}" ${(zone.window_open_time || 30)===m?'selected':''}>${m} min</option>`).join('')}
@@ -2538,7 +2864,12 @@
                     ` : ''}
                 `;
             } else {
+                const hs = zone.heating_stats || { today_minutes: 0, last_24h_minutes: 0, week_minutes: 0 };
                 tabContent = `
+                    <div class="stats-mini-grid">
+                        <div class="stat-mini-card"><div class="stat-mini-label">Heating Today</div><div class="stat-mini-val">${formatDurationMinutes(hs.today_minutes)}</div></div>
+                        <div class="stat-mini-card"><div class="stat-mini-label">Last 7 Days</div><div class="stat-mini-val">${formatDurationMinutes(hs.week_minutes)}</div></div>
+                    </div>
                     <div style="display:flex; justify-content:space-between; align-items:center;">
                         <span style="font-size:12.5px; font-weight:700; color:var(--m3-on-surface-variant);">Period</span>
                         <select id="history-period" class="m3-select m3-input-sm" onchange="loadHistory(${zone.zone_id}, parseInt(this.value, 10))">

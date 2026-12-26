@@ -615,6 +615,24 @@ class TadoLocalAPI:
                                         break
                         self.skills_manager.record_thermal_sample(zone_id, z_heating, z_temp, z_target)
 
+                # Enforce configured per-zone Min/Max temperature limits if dial changed target
+                if (
+                    isinstance(zone_id, int)
+                    and char_name == 'TargetTemperature'
+                    and hasattr(self, 'skills_manager')
+                    and self.skills_manager
+                    and hasattr(self.skills_manager, 'enforce_zone_temperature_limits')
+                ):
+                    zinfo = self.state_manager.zone_cache.get(zone_id, {}) if isinstance(getattr(self.state_manager, 'zone_cache', None), dict) else {}
+                    leader_id = zinfo.get('leader_device_id') or device_id
+                    if device_id == leader_id:
+                        l_state = self.state_manager.get_current_state(leader_id)
+                        obs_target = l_state.get('target_temperature') if isinstance(l_state, dict) else None
+                        if obs_target is not None:
+                            asyncio.create_task(
+                                self.skills_manager.enforce_zone_temperature_limits(zone_id, obs_target)
+                            )
+
             # Send to event stream for clients (always, even during init)
             # Don't send raw characteristic events anymore - we'll send aggregated state changes
 

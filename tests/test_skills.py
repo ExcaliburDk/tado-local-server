@@ -374,3 +374,125 @@ class TestSkillsManager:
         res4 = await scheduler.evaluate_zone(1, now=t4)
         assert res4 == 21.0
         mock_api.set_zone_temperature.assert_awaited_once_with(1, 21.0)
+
+    @pytest.mark.asyncio
+    async def test_manual_boost_and_expiry_restores_schedule(self, skills_db, mock_api):
+        """Timed boost override prevents scheduler overwrites until expiry, then restores schedule."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        scheduler = LocalScheduler(mock_api, skills_db)
+        scheduler.save_zone_schedule(
+            zone_id=1,
+            blocks=[
+                {"day_of_week": -1, "start_time": "07:00", "target_temperature": 18.0},
+                {"day_of_week": -1, "start_time": "15:00", "target_temperature": 21.0},
+            ],
+            enabled=True,
+        )
+
+        t_start = datetime.datetime(2026, 12, 26, 10, 0, 0)
+        # Apply schedule initially (18.0°C)
+        assert await scheduler.evaluate_zone(1, now=t_start) == 18.0
+
+        # Start 30m Boost to 25.0°C
+        ov = scheduler.set_manual_override(1, target_temperature=25.0, duration_minutes=30, override_type="boost", now=t_start)
+        assert ov["active"] is True
+        assert ov["remaining_seconds"] == 1800
+
+        # During boost (10:15), scheduler must not overwrite boost
+        mock_api.set_zone_temperature.reset_mock()
+        assert await scheduler.evaluate_zone(1, now=t_start + datetime.timedelta(minutes=15)) is None
+        mock_api.set_zone_temperature.assert_not_awaited()
+
+        # After expiry (10:31), override clears and restores 18.0°C schedule block
+        res_after = await scheduler.evaluate_zone(1, now=t_start + datetime.timedelta(minutes=31))
+        assert res_after == 18.0
+        mock_api.set_zone_temperature.assert_awaited_once_with(1, 18.0)
+        assert scheduler.get_manual_override(1, now=t_start + datetime.timedelta(minutes=31)) is None
+
+    @pytest.mark.asyncio
+    async def test_until_next_block_override_resumes_at_block_change(self, skills_db, mock_api):
+        """Until-next-block override holds until schedule transitions to the next block."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        scheduler = LocalScheduler(mock_api, skills_db)
+        scheduler.save_zone_schedule(
+            zone_id=1,
+            blocks=[
+                {"day_of_week": -1, "start_time": "07:00", "target_temperature": 18.0},
+                {"day_of_week": -1, "start_time": "15:00", "target_temperature": 21.0},
+            ],
+            enabled=True,
+        )
+
+        t_morning = datetime.datetime(2026, 12, 26, 10, 0, 0)
+        ov = scheduler.set_manual_override(1, target_temperature=22.5, override_type="until_next_block", now=t_morning)
+        assert ov["active"] is True
+
+        # Still inside 07:00 block at 12:00 -> stays overridden
+        assert await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 26, 12, 0, 0)) is None
+
+        # At 15:00 block transition -> override expires and 21.0°C block applies
+        mock_api.set_zone_temperature.reset_mock()
+        res = await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 26, 15, 0, 0))
+        assert res == 21.0
+        mock_api.set_zone_temperature.assert_awaited_once_with(1, 21.0)
+
+    @pytest.mark.asyncio
+    async def test_zone_temperature_limits_clamp_and_enforce(self, skills_db, mock_api):
+        """Per-zone min/max temperature limits clamp API values and push back physical dials."""
+        mgr = SkillsManager(skills_db, api=mock_api)
+        saved = mgr.set_zone_limits(1, min_temp=16.0, max_temp=22.0, child_lock=True)
+        assert saved["min_temp"] == 16.0
+        assert saved["max_temp"] == 22.0
+        assert saved["child_lock"] is True
+
+        with pytest.raises(ValueError):
+            mgr.set_zone_limits(1, min_temp=24.0, max_temp=20.0)
+
+        assert mgr.clamp_temperature_for_zone(1, 25.0) == (22.0, "clamped to zone maximum (22.0°C)")
+        assert mgr.clamp_temperature_for_zone(1, 14.0) == (16.0, "clamped to zone minimum (16.0°C)")
+        assert mgr.clamp_temperature_for_zone(1, 20.0) == (20.0, None)
+
+        enforced = await mgr.enforce_zone_temperature_limits(1, 25.0)
+        assert enforced == 22.0
+        mock_api.set_zone_temperature.assert_awaited_once_with(1, 22.0)
+
+    def test_heating_stats_aggregation_from_history(self, skills_db, mock_api):
+        """Heating stats helper aggregates today and 7d heating minutes from device_state_history."""
+        import datetime
+        import sqlite3
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        now = datetime.datetime(2026, 12, 26, 12, 0, 0)
+        samples = [
+            (datetime.datetime(2026, 12, 25, 20, 0, 0), 1),   # yesterday heated 30m -> off at 20:30
+            (datetime.datetime(2026, 12, 25, 20, 30, 0), 0),
+            (datetime.datetime(2026, 12, 26, 9, 0, 0), 1),    # today heated 45m -> off at 09:45
+            (datetime.datetime(2026, 12, 26, 9, 45, 0), 0),
+        ]
+        conn = sqlite3.connect(skills_db)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS device_state_history (
+                device_id INTEGER NOT NULL,
+                timestamp_bucket TEXT NOT NULL,
+                current_heating_cooling_state INTEGER,
+                PRIMARY KEY (device_id, timestamp_bucket)
+            )
+            """
+        )
+        for dt, st in samples:
+            conn.execute(
+                "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state) VALUES (1, ?, ?)",
+                (dt.strftime("%Y%m%d%H%M%S"), st),
+            )
+        conn.commit()
+        conn.close()
+
+        stats = mgr.get_all_heating_stats(now=now)
+        assert stats[1]["today_minutes"] == 45
+        assert stats[1]["last_24h_minutes"] == 75
+        assert stats[1]["week_minutes"] == 75

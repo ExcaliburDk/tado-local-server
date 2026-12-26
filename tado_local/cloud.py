@@ -1370,6 +1370,29 @@ class TadoCloudAPI:
             logger.error(f"Error switching off SMART schedule {url}: {e}")
             return None
 
+    async def set_device_child_lock(self, serial_no: str, enabled: bool) -> bool:
+        """Enable or disable hardware child lock on a Tado device via Cloud API."""
+        if aiohttp is None or not serial_no:
+            return False
+
+        try:
+            headers = await self.get_headers()
+            url = f"{self.API_BASE_URL}/devices/{serial_no}/childLock"
+            payload = {"childLockEnabled": bool(enabled)}
+
+            async with aiohttp.ClientSession() as session:
+                async with session.put(url, headers=headers, json=payload) as resp:
+                    self._update_rate_limit(resp.headers)
+                    if resp.status in (200, 204):
+                        logger.info(f"Set child lock={enabled} for device {serial_no}")
+                        return True
+                    error_text = await resp.text()
+                    logger.warning(f"Failed child lock PUT {url}: HTTP {resp.status} - {error_text}")
+                    return False
+        except Exception as e:
+            logger.error(f"Error setting child lock for {serial_no}: {e}")
+            return False
+
     # ========================================================================
     # Tado Cloud API Methods
     # ========================================================================

@@ -127,12 +127,23 @@ class SkillsManager:
         self.thermal_sessions: Dict[int, Dict[str, Any]] = {}  # zone_id -> active heating ramp session
         self.valve_exercise_active: Dict[int, Dict[str, Any]] = {}  # zone_id -> active valve flush metadata
         self.valve_exercise_batch_task: Optional[asyncio.Task] = None
+        self._limit_enforce_cooldown: Dict[int, float] = {}
+        self._heating_stats_cache: Optional[Tuple[float, Dict[int, Dict[str, Any]]]] = None
 
         self._ensure_default_skills()
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS zone_temperature_limits (
+                zone_id INTEGER PRIMARY KEY,
+                min_temp REAL,
+                max_temp REAL,
+                child_lock BOOLEAN NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         return conn
 
     def _ensure_default_skills(self):
@@ -1657,3 +1668,221 @@ class SkillsManager:
                 await self.exercise_zone(zid, trigger="auto", wait=False)
 
         return due_zones
+
+    # -------------------------------------------------------------------------
+    # Skill 7: Temperature Limits, Child Lock & Heating Duration Analytics
+    # -------------------------------------------------------------------------
+
+    def get_zone_limits(self, zone_id: int) -> Dict[str, Any]:
+        """Get configured min/max temperature limits and child lock state for a zone."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT zone_id, min_temp, max_temp, child_lock FROM zone_temperature_limits WHERE zone_id = ?",
+                (zone_id,),
+            ).fetchone()
+            if not row:
+                return {"zone_id": zone_id, "min_temp": None, "max_temp": None, "child_lock": False}
+            return {
+                "zone_id": row["zone_id"],
+                "min_temp": float(row["min_temp"]) if row["min_temp"] is not None else None,
+                "max_temp": float(row["max_temp"]) if row["max_temp"] is not None else None,
+                "child_lock": bool(row["child_lock"]),
+            }
+        finally:
+            conn.close()
+
+    def get_all_zone_limits(self) -> Dict[int, Dict[str, Any]]:
+        """Get temperature limits and child lock states for all configured zones."""
+        conn = self._get_connection()
+        results: Dict[int, Dict[str, Any]] = {}
+        try:
+            for row in conn.execute(
+                "SELECT zone_id, min_temp, max_temp, child_lock FROM zone_temperature_limits"
+            ).fetchall():
+                results[row["zone_id"]] = {
+                    "zone_id": row["zone_id"],
+                    "min_temp": float(row["min_temp"]) if row["min_temp"] is not None else None,
+                    "max_temp": float(row["max_temp"]) if row["max_temp"] is not None else None,
+                    "child_lock": bool(row["child_lock"]),
+                }
+            return results
+        finally:
+            conn.close()
+
+    def set_zone_limits(
+        self,
+        zone_id: int,
+        min_temp: Optional[float] = None,
+        max_temp: Optional[float] = None,
+        child_lock: Optional[bool] = None,
+        clear_min: bool = False,
+        clear_max: bool = False,
+    ) -> Dict[str, Any]:
+        """Save per-zone temperature guard limits and child lock flag."""
+        cur = self.get_zone_limits(zone_id)
+        new_min = None if clear_min else (float(min_temp) if min_temp is not None else cur["min_temp"])
+        new_max = None if clear_max else (float(max_temp) if max_temp is not None else cur["max_temp"])
+        new_lock = bool(child_lock) if child_lock is not None else cur["child_lock"]
+
+        if new_min is not None and not (5.0 <= new_min <= 30.0):
+            raise ValueError("min_temp must be between 5.0 and 30.0°C")
+        if new_max is not None and not (5.0 <= new_max <= 30.0):
+            raise ValueError("max_temp must be between 5.0 and 30.0°C")
+        if new_min is not None and new_max is not None and new_min > new_max:
+            raise ValueError("min_temp cannot exceed max_temp")
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_temperature_limits (zone_id, min_temp, max_temp, child_lock, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    min_temp = excluded.min_temp,
+                    max_temp = excluded.max_temp,
+                    child_lock = excluded.child_lock,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, new_min, new_max, 1 if new_lock else 0),
+            )
+            conn.commit()
+            return self.get_zone_limits(zone_id)
+        finally:
+            conn.close()
+
+    def clamp_temperature_for_zone(
+        self, zone_id: int, temperature: float
+    ) -> Tuple[float, Optional[str]]:
+        """Clamp target temperature against configured zone min/max limits."""
+        limits = self.get_zone_limits(zone_id)
+        min_t = limits.get("min_temp")
+        max_t = limits.get("max_temp")
+        if min_t is not None and temperature < min_t:
+            return min_t, f"clamped to zone minimum ({min_t:.1f}°C)"
+        if max_t is not None and temperature > max_t:
+            return max_t, f"clamped to zone maximum ({max_t:.1f}°C)"
+        return temperature, None
+
+    async def enforce_zone_temperature_limits(
+        self, zone_id: int, observed_target: Optional[float]
+    ) -> Optional[float]:
+        """Push physical dial changes back inside configured zone min/max bounds."""
+        if observed_target is None or not self.api:
+            return None
+        clamped, reason = self.clamp_temperature_for_zone(zone_id, float(observed_target))
+        if not reason:
+            return None
+
+        now_ts = time.time()
+        if now_ts - self._limit_enforce_cooldown.get(zone_id, 0.0) < 5.0:
+            return None
+        self._limit_enforce_cooldown[zone_id] = now_ts
+
+        logger.info(
+            f"[TempLimits] Zone {zone_id} observed {observed_target:.1f}°C ({reason}); enforcing {clamped:.1f}°C"
+        )
+        await self.api.set_zone_temperature(zone_id, clamped)
+        return clamped
+
+    def get_all_heating_stats(
+        self, now: Optional[datetime.datetime] = None, cache_seconds: float = 60.0
+    ) -> Dict[int, Dict[str, Any]]:
+        """Compute today's, last-24h, and 7-day active heating minutes per zone from history."""
+        now_ts = time.time()
+        if (
+            now is None
+            and self._heating_stats_cache is not None
+            and (now_ts - self._heating_stats_cache[0]) < cache_seconds
+        ):
+            return self._heating_stats_cache[1]
+
+        now_dt = now or datetime.datetime.now()
+        today_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        day24_start = now_dt - datetime.timedelta(hours=24)
+        week_start = now_dt - datetime.timedelta(days=7)
+        cutoff_bucket = week_start.strftime("%Y%m%d%H%M%S")
+
+        results: Dict[int, Dict[str, Any]] = {}
+        if not self.api or not getattr(self.api, "state_manager", None):
+            return results
+
+        sm = self.api.state_manager
+        dev_to_zones: Dict[int, List[int]] = {}
+        for zid, zinfo in getattr(sm, "zone_cache", {}).items():
+            results[zid] = {"today_minutes": 0, "last_24h_minutes": 0, "week_minutes": 0}
+            leader_id = zinfo.get("leader_device_id")
+            if zinfo.get("is_circuit_driver"):
+                valve_devs = [
+                    did for did, dinfo in getattr(sm, "device_info_cache", {}).items()
+                    if dinfo.get("zone_id") == zid and not dinfo.get("is_circuit_driver")
+                ]
+                target_dev = valve_devs[0] if valve_devs else leader_id
+            else:
+                target_dev = leader_id
+            if target_dev is not None:
+                dev_to_zones.setdefault(target_dev, []).append(zid)
+
+        if not dev_to_zones:
+            return results
+
+        conn = self._get_connection()
+        try:
+            placeholders = ",".join("?" for _ in dev_to_zones)
+            rows = conn.execute(
+                f"""
+                SELECT device_id, timestamp_bucket, current_heating_cooling_state
+                FROM device_state_history
+                WHERE device_id IN ({placeholders})
+                  AND timestamp_bucket >= ?
+                  AND current_heating_cooling_state IS NOT NULL
+                ORDER BY device_id ASC, timestamp_bucket ASC
+                """,
+                (*dev_to_zones.keys(), cutoff_bucket),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        per_dev: Dict[int, List[Tuple[datetime.datetime, int]]] = {}
+        for r in rows:
+            bkt = r["timestamp_bucket"]
+            try:
+                dt = datetime.datetime.strptime(bkt[:14], "%Y%m%d%H%M%S")
+            except (ValueError, TypeError):
+                continue
+            per_dev.setdefault(r["device_id"], []).append((dt, int(r["current_heating_cooling_state"])))
+
+        max_gap = 60.0  # cap per-interval carry to 60 min so offline gaps don't overcount
+        for did, samples in per_dev.items():
+            if not samples:
+                continue
+            today_sec = 0.0
+            h24_sec = 0.0
+            week_sec = 0.0
+            # Include tail up to now_dt (capped at max_gap)
+            extended = samples + [(now_dt, samples[-1][1])]
+            for idx in range(len(samples)):
+                t0, state0 = extended[idx]
+                t1, _ = extended[idx + 1]
+                if state0 != 1:
+                    continue
+                t1_capped = min(t1, t0 + datetime.timedelta(minutes=max_gap))
+                if t1_capped <= t0:
+                    continue
+                if t1_capped > week_start:
+                    week_sec += (t1_capped - max(t0, week_start)).total_seconds()
+                if t1_capped > day24_start:
+                    h24_sec += (t1_capped - max(t0, day24_start)).total_seconds()
+                if t1_capped > today_start:
+                    today_sec += (t1_capped - max(t0, today_start)).total_seconds()
+
+            for zid in dev_to_zones.get(did, []):
+                results[zid] = {
+                    "today_minutes": int(round(today_sec / 60.0)),
+                    "last_24h_minutes": int(round(h24_sec / 60.0)),
+                    "week_minutes": int(round(week_sec / 60.0)),
+                }
+
+        if now is None:
+            self._heating_stats_cache = (now_ts, results)
+        return results

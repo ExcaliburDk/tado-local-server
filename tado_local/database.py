@@ -231,6 +231,26 @@ CREATE TABLE IF NOT EXISTS zone_valve_exercise (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS zone_manual_overrides (
+    zone_id INTEGER PRIMARY KEY,
+    override_type TEXT NOT NULL DEFAULT 'boost',
+    target_temperature REAL NOT NULL,
+    heating_mode INTEGER NOT NULL DEFAULT 1,
+    expires_at TIMESTAMP,
+    block_key_at_start TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS zone_temperature_limits (
+    zone_id INTEGER PRIMARY KEY,
+    min_temp REAL,
+    max_temp REAL,
+    child_lock BOOLEAN NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
 """
 
 

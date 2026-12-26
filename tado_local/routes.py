@@ -154,6 +154,22 @@ class EarlyStartZoneConfigRequest(BaseModel):
     heating_rate_c_per_hour: Optional[float] = Field(default=None, ge=0.2, le=10.0)
 
 
+class ZoneBoostRequest(BaseModel):
+    temperature: float = Field(default=25.0, ge=MIN_TARGET_TEMPERATURE, le=MAX_TARGET_TEMPERATURE)
+    duration_minutes: Optional[int] = Field(default=30, ge=1, le=1440)
+    until_next_block: bool = False
+    permanent: bool = False
+    heating_mode: int = Field(default=1, ge=1, le=2)
+
+
+class ZoneLimitsRequest(BaseModel):
+    min_temp: Optional[float] = Field(default=None, ge=MIN_TARGET_TEMPERATURE, le=MAX_TARGET_TEMPERATURE)
+    max_temp: Optional[float] = Field(default=None, ge=MIN_TARGET_TEMPERATURE, le=MAX_TARGET_TEMPERATURE)
+    clear_min: bool = False
+    clear_max: bool = False
+    child_lock: Optional[bool] = None
+
+
 class CloudSyncSettingsRequest(BaseModel):
     auto_sync_enabled: Optional[bool] = None
     dynamic_interval_minutes: Optional[int] = Field(default=None, ge=5, le=1440)
@@ -592,8 +608,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
 
         zones = []
 
-        # Fetch local schedule statuses for all zones
+        # Fetch local schedule statuses and manual overrides for all zones
         sched_summary = {}
+        manual_overrides = {}
         scheduler = getattr(tado_api, 'scheduler', None)
         if scheduler and hasattr(scheduler, 'get_all_schedules'):
             try:
@@ -602,6 +619,13 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     sched_summary = res
             except Exception as e:
                 logger.debug(f"Could not fetch schedule summary: {e}")
+        if scheduler and hasattr(scheduler, 'get_all_manual_overrides'):
+            try:
+                res = scheduler.get_all_manual_overrides()
+                if isinstance(res, dict):
+                    manual_overrides = res
+            except Exception as e:
+                logger.debug(f"Could not fetch manual overrides: {e}")
 
         # Fetch skills status if available
         skills = getattr(tado_api, 'skills_manager', None)
@@ -609,6 +633,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         open_windows = {}
         thermal_profiles = {}
         valve_statuses = {}
+        zone_limits = {}
+        heating_stats = {}
         if skills:
             if hasattr(skills, 'get_away_status'):
                 try:
@@ -636,6 +662,20 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     res = skills.get_all_valve_exercise_status()
                     if isinstance(res, dict):
                         valve_statuses = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_zone_limits'):
+                try:
+                    res = skills.get_all_zone_limits()
+                    if isinstance(res, dict):
+                        zone_limits = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_heating_stats'):
+                try:
+                    res = skills.get_all_heating_stats()
+                    if isinstance(res, dict):
+                        heating_stats = res
                 except Exception:
                     pass
 
@@ -752,6 +792,16 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             is_sched_enabled = bool(zone_sched.get('enabled', False)) if isinstance(zone_sched, dict) else False
             sched_blocks_count = int(zone_sched.get('block_count', 0)) if isinstance(zone_sched, dict) else 0
 
+            air_comfort = None
+            if skills and hasattr(skills, 'evaluate_zone_air_comfort'):
+                try:
+                    air_comfort = skills.evaluate_zone_air_comfort(
+                        state_summary.get('cur_temp_c'),
+                        state_summary.get('hum_perc'),
+                    )
+                except Exception:
+                    air_comfort = None
+
             zones.append({
                 'zone_id': zone_id,
                 'name': name,
@@ -776,6 +826,10 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'thermal_profile': thermal_profiles.get(zone_id) if isinstance(thermal_profiles, dict) else None,
                 'valve_exercise': valve_statuses.get(zone_id) if isinstance(valve_statuses, dict) else None,
                 'valve_exercise_active': bool(valve_statuses.get(zone_id, {}).get('is_exercising', False)) if isinstance(valve_statuses, dict) and isinstance(valve_statuses.get(zone_id), dict) else False,
+                'manual_override': manual_overrides.get(zone_id) if isinstance(manual_overrides, dict) else None,
+                'limits': zone_limits.get(zone_id) if isinstance(zone_limits, dict) else {'zone_id': zone_id, 'min_temp': None, 'max_temp': None, 'child_lock': False},
+                'heating_stats': heating_stats.get(zone_id) if isinstance(heating_stats, dict) else {'today_minutes': 0, 'last_24h_minutes': 0, 'week_minutes': 0},
+                'air_comfort': air_comfort,
                 'state': state_summary
             })
 
@@ -1277,6 +1331,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 heating_mode: Optional[int] = None,
                 persistant: Optional[bool] = False,
                 persistent: Optional[bool] = None,
+                duration_minutes: Optional[int] = None,
+                until_next_block: Optional[bool] = False,
                 api_key: Optional[str] = Depends(get_api_key)
              ):
         """
@@ -1449,6 +1505,14 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 logger.error(f"Failed cloud control for zone {zone_id}: {e}")
                 raise HTTPException(status_code=500, detail=f"Failed to set persistent cloud control: {str(e)}")
 
+        # Clamp target temperature against per-zone min/max limits if configured
+        skills = getattr(tado_api, 'skills_manager', None)
+        if resolved_temperature is not None and skills and hasattr(skills, 'clamp_temperature_for_zone'):
+            clamped_t, clamp_reason = skills.clamp_temperature_for_zone(zone_id, float(resolved_temperature))
+            if clamp_reason:
+                logger.info(f"Zone {zone_id} ({zone_name}): {resolved_temperature}°C {clamp_reason}")
+                resolved_temperature = clamped_t
+
         # Build characteristic updates
         char_updates = {}
 
@@ -1510,12 +1574,34 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         try:
             await tado_api.set_device_characteristics(leader_device_id, char_updates)
 
+            # Update timed / until-next-block / resume overrides on local scheduler
+            scheduler = getattr(tado_api, 'scheduler', None)
+            override_info = None
+            if scheduler:
+                if temperature == -1 and hasattr(scheduler, 'clear_manual_override'):
+                    scheduler.clear_manual_override(zone_id)
+                    if hasattr(scheduler, 'evaluate_zone'):
+                        await scheduler.evaluate_zone(zone_id, force=True)
+                elif (until_next_block or (duration_minutes is not None and duration_minutes > 0)) and hasattr(scheduler, 'set_manual_override'):
+                    eff_temp = resolved_temperature if resolved_temperature is not None else (
+                        (tado_api.state_manager.get_current_state(leader_device_id) or {}).get('target_temperature') or 20.0
+                    )
+                    eff_mode = char_updates.get('target_heating_cooling_state', 1)
+                    override_info = scheduler.set_manual_override(
+                        zone_id=zone_id,
+                        target_temperature=float(eff_temp),
+                        heating_mode=int(eff_mode),
+                        override_type='until_next_block' if until_next_block else 'timed',
+                        duration_minutes=None if until_next_block else int(duration_minutes),
+                    )
+
             return {
                 'success': True,
                 'zone_id': zone_id,
                 'zone_name': zone_name,
                 'leader_device_id': leader_device_id,
                 'leader_serial': leader_serial,
+                'override': override_info,
                 'applied': {
                     'target_temperature': resolved_temperature,
                     'heating_enabled': resolved_heating_enabled,
@@ -1600,6 +1686,153 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         except Exception as e:
             logger.error(f"Error identifying zone {zone_id}: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    async def _apply_zone_boost(tado_api, zone_id: int, req: ZoneBoostRequest) -> Dict[str, Any]:
+        """Helper to apply a timed boost or until-next-block override to a single zone."""
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+
+        skills = getattr(tado_api, 'skills_manager', None)
+        target_t = float(req.temperature)
+        if skills and hasattr(skills, 'clamp_temperature_for_zone'):
+            target_t, _ = skills.clamp_temperature_for_zone(zone_id, target_t)
+
+        await tado_api.set_zone_temperature(zone_id, target_t, heating_enabled=True)
+        scheduler = getattr(tado_api, 'scheduler', None)
+        override_info = None
+        if scheduler and hasattr(scheduler, 'set_manual_override'):
+            if req.until_next_block:
+                ov_type, dur = "until_next_block", None
+            elif req.permanent:
+                ov_type, dur = "manual", None
+            else:
+                ov_type, dur = "boost", (req.duration_minutes or 30)
+            override_info = scheduler.set_manual_override(
+                zone_id=zone_id,
+                target_temperature=target_t,
+                heating_mode=req.heating_mode,
+                override_type=ov_type,
+                duration_minutes=dur,
+            )
+        return {"success": True, "zone_id": zone_id, "temperature": target_t, "override": override_info}
+
+    @app.post("/zones/boost", tags=["Zones"])
+    async def boost_all_zones(req: ZoneBoostRequest, api_key: Optional[str] = Depends(get_api_key)):
+        """Boost or apply a timed override to all heating zones."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if not tado_api.pairing:
+            raise HTTPException(status_code=503, detail="Bridge not connected")
+        results = []
+        for zid, zinfo in tado_api.state_manager.zone_cache.items():
+            if (zinfo.get('zone_type') or 'HEATING') == 'HEATING':
+                results.append(await _apply_zone_boost(tado_api, zid, req))
+        return {"success": True, "boosted_count": len(results), "results": results}
+
+    @app.post("/zones/override/cancel", tags=["Zones"])
+    async def cancel_all_zone_overrides(api_key: Optional[str] = Depends(get_api_key)):
+        """Cancel all active manual/boost overrides and resume local schedules."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        scheduler = getattr(tado_api, 'scheduler', None)
+        cancelled = []
+        if scheduler and hasattr(scheduler, 'get_all_manual_overrides'):
+            for zid in list(scheduler.get_all_manual_overrides().keys()):
+                scheduler.clear_manual_override(zid)
+                await scheduler.evaluate_zone(zid, force=True)
+                cancelled.append(zid)
+        return {"success": True, "cancelled_zones": cancelled}
+
+    @app.post("/zones/{zone_id}/boost", tags=["Zones"])
+    async def boost_zone(zone_id: int, req: ZoneBoostRequest, api_key: Optional[str] = Depends(get_api_key)):
+        """Boost a zone or apply a timed / until-next-block override."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if not tado_api.pairing:
+            raise HTTPException(status_code=503, detail="Bridge not connected")
+        return await _apply_zone_boost(tado_api, zone_id, req)
+
+    @app.post("/zones/{zone_id}/override/cancel", tags=["Zones"])
+    async def cancel_zone_override(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Cancel active boost/override for a zone and immediately resume schedule."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        scheduler = getattr(tado_api, 'scheduler', None)
+        cleared = False
+        if scheduler and hasattr(scheduler, 'clear_manual_override'):
+            cleared = scheduler.clear_manual_override(zone_id)
+            await scheduler.evaluate_zone(zone_id, force=True)
+        return {"success": True, "zone_id": zone_id, "cleared": cleared}
+
+    @app.get("/zones/{zone_id}/limits", tags=["Zones"])
+    async def get_zone_limits(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Get configured min/max temperature limits and child lock status for a zone."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_zone_limits'):
+            return {"zone_id": zone_id, "min_temp": None, "max_temp": None, "child_lock": False}
+        return skills.get_zone_limits(zone_id)
+
+    @app.post("/zones/{zone_id}/limits", tags=["Zones"])
+    async def update_zone_limits(zone_id: int, req: ZoneLimitsRequest, api_key: Optional[str] = Depends(get_api_key)):
+        """Set per-zone min/max temperature limits and optional hardware child lock."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'set_zone_limits'):
+            raise HTTPException(status_code=501, detail="Zone limits not supported")
+
+        prev = skills.get_zone_limits(zone_id)
+        try:
+            updated = skills.set_zone_limits(
+                zone_id,
+                min_temp=req.min_temp,
+                max_temp=req.max_temp,
+                child_lock=req.child_lock,
+                clear_min=req.clear_min,
+                clear_max=req.clear_max,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        # Clamp active zone target immediately if outside the new bounds
+        zinfo = tado_api.state_manager.zone_cache.get(zone_id, {})
+        leader_id = zinfo.get('leader_device_id')
+        if leader_id and tado_api.pairing:
+            cur_state = tado_api.state_manager.get_current_state(leader_id) or {}
+            cur_target = cur_state.get('target_temperature')
+            if cur_target is not None:
+                await skills.enforce_zone_temperature_limits(zone_id, cur_target)
+
+        # Apply hardware Child Lock via Tado Cloud API if toggled and Cloud is authenticated
+        cloud_applied = None
+        if req.child_lock is not None and req.child_lock != prev.get('child_lock'):
+            cloud_api = getattr(tado_api, 'cloud_api', None)
+            if cloud_api and cloud_api.is_authenticated() and hasattr(cloud_api, 'set_device_child_lock'):
+                serials = [
+                    dinfo.get('serial_number')
+                    for dinfo in tado_api.state_manager.device_info_cache.values()
+                    if dinfo.get('zone_id') == zone_id and dinfo.get('serial_number')
+                ]
+                results = [await cloud_api.set_device_child_lock(s, bool(req.child_lock)) for s in serials]
+                cloud_applied = bool(results) and all(results)
+            else:
+                cloud_applied = False
+
+        return {**updated, "cloud_child_lock_applied": cloud_applied}
 
     @app.get("/zones/{zone_id}/schedule", tags=["Schedules"])
     async def get_zone_schedule(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
