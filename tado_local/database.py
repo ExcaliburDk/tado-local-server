@@ -167,6 +167,10 @@ CREATE TABLE IF NOT EXISTS tado_cloud_settings (
     static_interval_hours INTEGER NOT NULL DEFAULT 24,
     sync_devices_on_dynamic BOOLEAN NOT NULL DEFAULT 1,
     calls_reserve INTEGER,
+    night_economy_enabled BOOLEAN NOT NULL DEFAULT 0,
+    night_start TEXT NOT NULL DEFAULT '23:00',
+    night_end TEXT NOT NULL DEFAULT '06:00',
+    night_interval_minutes INTEGER NOT NULL DEFAULT 0,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """

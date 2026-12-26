@@ -148,6 +148,14 @@ class AwayModeRequest(BaseModel):
     away_temp: Optional[float] = None
 
 
+class HolidayModeRequest(BaseModel):
+    enabled: bool
+    holiday_temp: Optional[float] = Field(default=None, ge=5.0, le=25.0)
+    return_at: Optional[str] = None
+    clear_return_at: bool = False
+    preheat_minutes: Optional[int] = Field(default=None, ge=0, le=360)
+
+
 class EarlyStartZoneConfigRequest(BaseModel):
     max_preheat_minutes: Optional[int] = Field(default=None, ge=10, le=360)
     adaptive_enabled: Optional[bool] = None
@@ -177,6 +185,10 @@ class CloudSyncSettingsRequest(BaseModel):
     sync_devices_on_dynamic: Optional[bool] = None
     calls_reserve: Optional[int] = Field(default=None, ge=0, le=50000)
     clear_calls_reserve: bool = False
+    night_economy_enabled: Optional[bool] = None
+    night_start: Optional[str] = None
+    night_end: Optional[str] = None
+    night_interval_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
 
 
 def _build_valve_fields(tado_api, zone_id: Optional[int], cur_heating: Optional[int], current_temp: Optional[float], target_temp: Optional[float], real_valve_position: Optional[int] = None) -> Dict[str, Any]:
@@ -630,6 +642,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         # Fetch skills status if available
         skills = getattr(tado_api, 'skills_manager', None)
         away_status = None
+        holiday_status = None
         open_windows = {}
         thermal_profiles = {}
         valve_statuses = {}
@@ -641,6 +654,13 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     res = skills.get_away_status()
                     if isinstance(res, dict):
                         away_status = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_holiday_status'):
+                try:
+                    res = skills.get_holiday_status()
+                    if isinstance(res, dict):
+                        holiday_status = res
                 except Exception:
                     pass
             if hasattr(skills, 'get_open_window_status'):
@@ -830,6 +850,11 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'limits': zone_limits.get(zone_id) if isinstance(zone_limits, dict) else {'zone_id': zone_id, 'min_temp': None, 'max_temp': None, 'child_lock': False},
                 'heating_stats': heating_stats.get(zone_id) if isinstance(heating_stats, dict) else {'today_minutes': 0, 'last_24h_minutes': 0, 'week_minutes': 0},
                 'air_comfort': air_comfort,
+                'offline': bool(
+                    leader_device_id is not None
+                    and isinstance(getattr(tado_api, 'offline_devices', None), dict)
+                    and leader_device_id in tado_api.offline_devices
+                ),
                 'state': state_summary
             })
 
@@ -863,7 +888,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             'homes': homes,
             'zones': zones,
             'count': len(zones),
-            'away_mode': away_status
+            'away_mode': away_status,
+            'holiday_mode': holiday_status
         }
 
     @app.post("/zones/set", tags=["Zones"])
@@ -1994,6 +2020,43 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             logger.error(f"Error setting away mode: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
+    @app.get("/api/skills/holiday", tags=["Skills"])
+    async def get_holiday_mode(api_key: Optional[str] = Depends(get_api_key)):
+        """Get current Holiday Mode status and return time."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_holiday_status'):
+            raise HTTPException(status_code=503, detail="Holiday mode not available")
+        try:
+            return skills.get_holiday_status()
+        except Exception as e:
+            logger.error(f"Error getting holiday status: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/skills/holiday", tags=["Skills"])
+    async def set_holiday_mode(
+        request: HolidayModeRequest,
+        api_key: Optional[str] = Depends(get_api_key)
+    ):
+        """Enable or disable Holiday Mode with optional return date/time."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'set_holiday_mode'):
+            raise HTTPException(status_code=503, detail="Holiday mode not available")
+        try:
+            return await skills.set_holiday_mode(
+                enabled=request.enabled,
+                holiday_temp=request.holiday_temp,
+                return_at=request.return_at,
+                clear_return_at=request.clear_return_at,
+                preheat_minutes=request.preheat_minutes,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.error(f"Error setting holiday mode: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
     @app.get("/api/skills/open_window", tags=["Skills"])
     async def get_active_open_windows(api_key: Optional[str] = Depends(get_api_key)):
         """Get all currently active open windows."""
@@ -2998,6 +3061,10 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 sync_devices_on_dynamic=request.sync_devices_on_dynamic,
                 calls_reserve=request.calls_reserve,
                 clear_calls_reserve=request.clear_calls_reserve,
+                night_economy_enabled=request.night_economy_enabled,
+                night_start=request.night_start,
+                night_end=request.night_end,
+                night_interval_minutes=request.night_interval_minutes,
             )
             return cloud_api.calculate_sync_budget()
         except Exception as e:

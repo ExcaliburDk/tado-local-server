@@ -65,6 +65,9 @@ class TadoLocalAPI:
         self.scheduler = LocalScheduler(self, db_path)
         self.skills_manager = SkillsManager(self.db_path, api=self)
         self.is_initializing = False  # Flag to suppress logging during startup
+        self.offline_devices: Dict[int, float] = {}  # device_id -> first seen offline timestamp
+        self._offline_miss_counts: Dict[int, int] = defaultdict(int)
+        self._recovery_cooldown: Dict[int, float] = {}
 
         # Cleanup tracking
         self.subscribed_characteristics: List[tuple[int, int]] = []
@@ -488,8 +491,11 @@ class TadoLocalAPI:
                 return
 
             # Ignore None values - these typically indicate network/connection issues
-            # Events will restore the actual values once connection is restored
+            # Track consecutive misses for Offline TRV Recovery once connection returns
             if value is None:
+                miss_dev_id = self.accessories_id.get(aid)
+                if miss_dev_id is not None and not self.is_initializing:
+                    self.mark_device_offline(miss_dev_id, reason="null value")
                 logger.debug(f"[{source}] Ignoring None value for aid={aid} iid={iid} (likely connection issue)")
                 return
 
@@ -528,6 +534,9 @@ class TadoLocalAPI:
             # Get device info for better logging
             device_id = self.accessories_id.get(aid)
             device_info = self.state_manager.get_device_info(device_id) if device_id else {}
+            if device_id and (device_id in self.offline_devices or self._offline_miss_counts.get(device_id, 0) > 0):
+                z_id = device_info.get('zone_id') if isinstance(device_info, dict) else None
+                await self._recover_device_if_needed(device_id, z_id)
             zone_name = device_info.get('zone_name', 'No Zone')
             device_name = device_info.get('name') or device_info.get('serial_number', f'Device {device_id}')
             is_zone_leader = device_info.get('is_zone_leader', False)
@@ -1070,6 +1079,56 @@ class TadoLocalAPI:
 
                 except Exception as e:
                     logger.error(f"Error polling batch: {e}")
+                    if not self.is_initializing:
+                        failed_devs = {self.accessories_id.get(a) for a, _ in batch}
+                        for did in failed_devs:
+                            if did is not None:
+                                self.mark_device_offline(did, reason="poll error")
+
+    def mark_device_offline(self, device_id: int, reason: str = "unreachable", min_misses: int = 2):
+        """Record an offline/missed read for a thermostat and flag offline after threshold."""
+        self._offline_miss_counts[device_id] += 1
+        if self._offline_miss_counts[device_id] >= min_misses and device_id not in self.offline_devices:
+            self.offline_devices[device_id] = time.time()
+            dev_info = self.state_manager.get_device_info(device_id) or {}
+            name = dev_info.get('name') or dev_info.get('serial_number') or f"Device {device_id}"
+            logger.warning(f"[Recovery] {name} (device {device_id}) marked offline ({reason})")
+
+    async def _recover_device_if_needed(self, device_id: int, zone_id: Optional[int]):
+        """When a previously offline thermostat responds again, replay active schedule or target."""
+        self._offline_miss_counts.pop(device_id, None)
+        offline_since = self.offline_devices.pop(device_id, None)
+        if offline_since is None or self.is_initializing or not zone_id:
+            return
+
+        now_ts = time.time()
+        if now_ts - self._recovery_cooldown.get(device_id, 0.0) < 10.0:
+            return
+        self._recovery_cooldown[device_id] = now_ts
+
+        down_s = int(max(0, now_ts - offline_since))
+        dev_info = self.state_manager.get_device_info(device_id) or {}
+        name = dev_info.get('name') or dev_info.get('serial_number') or f"Device {device_id}"
+        logger.info(f"[Recovery] {name} back online after {down_s}s — re-applying active zone intent")
+
+        try:
+            sched_enabled = False
+            if self.scheduler and hasattr(self.scheduler, 'get_zone_schedule'):
+                cfg = self.scheduler.get_zone_schedule(zone_id)
+                sched_enabled = bool(isinstance(cfg, dict) and cfg.get('enabled'))
+
+            if sched_enabled and self.scheduler:
+                await self.scheduler.evaluate_zone(zone_id, force=True)
+            else:
+                zinfo = self.state_manager.zone_cache.get(zone_id, {})
+                leader_id = zinfo.get('leader_device_id') or device_id
+                cur = self.state_manager.get_current_state(leader_id) or {}
+                tgt = cur.get('target_temperature')
+                mode = cur.get('target_heating_cooling_state', 1)
+                if tgt is not None and float(tgt) >= 5.0 and mode in (1, 2):
+                    await self.set_zone_temperature(zone_id, float(tgt), heating_enabled=True)
+        except Exception as e:
+            logger.error(f"[Recovery] Failed re-applying target for zone {zone_id}: {e}")
 
     async def handle_homekit_event(self, event_data):
         """Handle incoming HomeKit events and update device states."""

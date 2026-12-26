@@ -536,9 +536,21 @@ class LocalScheduler:
         finally:
             conn.close()
 
-        # Check if Skills override schedule (Away Mode or active Open Window)
+        # Check if Skills override schedule (Away Mode, Holiday Mode, Open Window, Valve Exercise)
         skills = getattr(self.api, "skills_manager", None)
         if skills:
+            if hasattr(skills, "check_and_expire_holiday"):
+                try:
+                    await skills.check_and_expire_holiday(now=now)
+                except Exception:
+                    pass
+            if hasattr(skills, "get_holiday_status"):
+                try:
+                    hol_status = skills.get_holiday_status(now=now)
+                    if isinstance(hol_status, dict) and hol_status.get("enabled"):
+                        return None
+                except Exception:
+                    pass
             if hasattr(skills, "get_away_status"):
                 try:
                     away_status = skills.get_away_status()
@@ -637,6 +649,13 @@ class LocalScheduler:
 
     async def evaluate_all(self, force: bool = False):
         """Evaluate all enabled zones."""
+        skills = getattr(self.api, "skills_manager", None)
+        if skills and hasattr(skills, "check_and_expire_holiday"):
+            try:
+                await skills.check_and_expire_holiday()
+            except Exception as e:
+                logger.debug(f"[LocalScheduler] Holiday check error: {e}")
+
         conn = self._get_connection()
         try:
             cur = conn.cursor()

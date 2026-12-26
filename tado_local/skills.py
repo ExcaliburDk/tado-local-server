@@ -493,6 +493,61 @@ class SkillsManager:
             "away_temp": float(config.get("away_temp", 16.0)),
         }
 
+    async def _apply_or_restore_setback_mode(
+        self,
+        enable: bool,
+        setback_temp: float,
+        saved_states: Dict[int, Dict[str, Any]],
+        label: str,
+    ):
+        """Shared helper to snapshot zone targets on setback or restore schedules/targets on exit."""
+        if not self.api or not self.api.state_manager:
+            return
+        zones = self.api.state_manager.zone_cache
+
+        if enable:
+            logger.info(f"[Skill:{label}] Activating setback at {setback_temp}°C across {len(zones)} zones")
+            for zone_id, zinfo in zones.items():
+                leader_id = zinfo.get("leader_device_id")
+                cur_state = self.api.state_manager.get_current_state(leader_id) if leader_id else {}
+                saved_states[zone_id] = {
+                    "target_temperature": cur_state.get("target_temperature", 20.0),
+                    "target_heating_cooling_state": cur_state.get("target_heating_cooling_state", 1),
+                }
+                try:
+                    await self.api.set_zone_temperature(zone_id, setback_temp, heating_enabled=True)
+                except Exception as e:
+                    logger.error(f"[Skill:{label}] Failed setting zone {zone_id} to {setback_temp}°C: {e}")
+            return
+
+        logger.info(f"[Skill:{label}] Deactivating setback (restoring schedules / previous targets)")
+        scheduler = getattr(self.api, "scheduler", None)
+        for zone_id in list(zones.keys()):
+            is_sched = False
+            if scheduler and hasattr(scheduler, "get_zone_schedule"):
+                try:
+                    sched_cfg = scheduler.get_zone_schedule(zone_id)
+                    if asyncio.iscoroutine(sched_cfg):
+                        sched_cfg = await sched_cfg
+                    if isinstance(sched_cfg, dict):
+                        is_sched = sched_cfg.get("enabled", False)
+                except Exception:
+                    is_sched = False
+
+            if is_sched and scheduler:
+                await scheduler.evaluate_zone(zone_id, force=True)
+                saved_states.pop(zone_id, None)
+            elif zone_id in saved_states:
+                saved = saved_states.pop(zone_id)
+                try:
+                    await self.api.set_zone_temperature(
+                        zone_id,
+                        saved.get("target_temperature", 20.0),
+                        heating_enabled=(saved.get("target_heating_cooling_state", 1) != 0),
+                    )
+                except Exception as e:
+                    logger.error(f"[Skill:{label}] Failed restoring zone {zone_id}: {e}")
+
     async def set_away_mode(self, is_away: bool, away_temp: Optional[float] = None) -> Dict[str, Any]:
         """Toggle Away Mode on or off and apply to all zones."""
         skill = self.get_skill(SKILL_AWAY_MODE)
@@ -501,62 +556,13 @@ class SkillsManager:
         temp = away_temp if away_temp is not None else float(config.get("away_temp", 16.0))
 
         if is_away == current_is_away:
-            # Still update away_temp if provided
             if away_temp is not None:
                 self.update_skill_config(SKILL_AWAY_MODE, {"away_temp": temp})
             return self.get_away_status()
 
         self.update_skill_config(SKILL_AWAY_MODE, {"is_away": is_away, "away_temp": temp})
+        await self._apply_or_restore_setback_mode(is_away, temp, self.away_saved_states, "AwayMode")
 
-        if not self.api:
-            return self.get_away_status()
-
-        zones = self.api.state_manager.zone_cache if self.api.state_manager else {}
-
-        if is_away:
-            # Transition to Away: save current temperatures and apply away temp
-            logger.info(f"[Skill:AwayMode] Activating Away Mode at {temp}°C across {len(zones)} zones")
-            for zone_id, zinfo in zones.items():
-                leader_id = zinfo.get("leader_device_id")
-                cur_state = self.api.state_manager.get_current_state(leader_id) if leader_id else {}
-                self.away_saved_states[zone_id] = {
-                    "target_temperature": cur_state.get("target_temperature", 20.0),
-                    "target_heating_cooling_state": cur_state.get("target_heating_cooling_state", 1),
-                }
-                try:
-                    await self.api.set_zone_temperature(zone_id, temp, heating_enabled=True)
-                except Exception as e:
-                    logger.error(f"[Skill:AwayMode] Failed setting zone {zone_id} to away temp: {e}")
-        else:
-            # Transition to Home: restore temperatures or schedule
-            logger.info(f"[Skill:AwayMode] Deactivating Away Mode (returning Home)")
-            scheduler = getattr(self.api, "scheduler", None)
-            for zone_id, zinfo in zones.items():
-                is_sched = False
-                if scheduler and hasattr(scheduler, "get_zone_schedule"):
-                    try:
-                        sched_cfg = scheduler.get_zone_schedule(zone_id)
-                        if asyncio.iscoroutine(sched_cfg):
-                            sched_cfg = await sched_cfg
-                        if isinstance(sched_cfg, dict):
-                            is_sched = sched_cfg.get("enabled", False)
-                    except Exception:
-                        is_sched = False
-
-                if is_sched and scheduler:
-                    await scheduler.evaluate_zone(zone_id, force=True)
-                elif zone_id in self.away_saved_states:
-                    saved = self.away_saved_states.pop(zone_id)
-                    try:
-                        await self.api.set_zone_temperature(
-                            zone_id,
-                            saved.get("target_temperature", 20.0),
-                            heating_enabled=(saved.get("target_heating_cooling_state", 1) != 0),
-                        )
-                    except Exception as e:
-                        logger.error(f"[Skill:AwayMode] Failed restoring zone {zone_id}: {e}")
-
-        # Broadcast SSE event
         if self.api and hasattr(self.api, "broadcast_event"):
             await self.api.broadcast_event({
                 "type": "skill_away_mode",
@@ -565,6 +571,94 @@ class SkillsManager:
             })
 
         return self.get_away_status()
+
+    def get_holiday_status(self, now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+        """Return current Holiday mode status, target temperature, and optional auto-return time."""
+        skill = self.get_skill(SKILL_AWAY_MODE)
+        config = skill["config"] if skill else {}
+        enabled = bool(config.get("holiday_enabled", False))
+        return_at = config.get("holiday_return_at")
+        preheat_mins = int(config.get("holiday_preheat_minutes", 0))
+        rem_sec = None
+        if enabled and return_at:
+            try:
+                ret_dt = datetime.datetime.fromisoformat(return_at)
+                now_dt = now or datetime.datetime.now()
+                rem_sec = max(0, int((ret_dt - now_dt).total_seconds()))
+            except ValueError:
+                pass
+        return {
+            "enabled": enabled,
+            "holiday_temp": float(config.get("holiday_temp", 15.0)),
+            "return_at": return_at,
+            "preheat_minutes": preheat_mins,
+            "remaining_seconds": rem_sec,
+        }
+
+    async def set_holiday_mode(
+        self,
+        enabled: bool,
+        holiday_temp: Optional[float] = None,
+        return_at: Optional[str] = None,
+        clear_return_at: bool = False,
+        preheat_minutes: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Enable or disable Holiday Mode with optional return date/time auto-resume."""
+        skill = self.get_skill(SKILL_AWAY_MODE)
+        config = skill["config"] if skill else {}
+        was_enabled = bool(config.get("holiday_enabled", False))
+        temp = float(holiday_temp) if holiday_temp is not None else float(config.get("holiday_temp", 15.0))
+        if not (5.0 <= temp <= 25.0):
+            raise ValueError("holiday_temp must be between 5.0 and 25.0°C")
+
+        new_return_at = None if (clear_return_at or not enabled) else (
+            return_at if return_at is not None else config.get("holiday_return_at")
+        )
+        if new_return_at:
+            datetime.datetime.fromisoformat(new_return_at)  # validate ISO format
+
+        new_preheat = int(preheat_minutes) if preheat_minutes is not None else int(config.get("holiday_preheat_minutes", 0))
+        new_preheat = max(0, min(360, new_preheat))
+
+        updates: Dict[str, Any] = {
+            "holiday_enabled": bool(enabled),
+            "holiday_temp": temp,
+            "holiday_return_at": new_return_at,
+            "holiday_preheat_minutes": new_preheat,
+        }
+        if enabled:
+            updates["is_away"] = False
+        self.update_skill_config(SKILL_AWAY_MODE, updates)
+
+        if enabled != was_enabled or (enabled and holiday_temp is not None):
+            await self._apply_or_restore_setback_mode(bool(enabled), temp, self.away_saved_states, "HolidayMode")
+
+        if self.api and hasattr(self.api, "broadcast_event"):
+            await self.api.broadcast_event({
+                "type": "skill_holiday_mode",
+                "enabled": bool(enabled),
+                "holiday_temp": temp,
+                "return_at": new_return_at,
+            })
+
+        return self.get_holiday_status()
+
+    async def check_and_expire_holiday(self, now: Optional[datetime.datetime] = None) -> bool:
+        """Automatically end Holiday Mode once return_at (minus preheat lead) is reached."""
+        st = self.get_holiday_status(now=now)
+        if not st["enabled"] or not st["return_at"]:
+            return False
+        try:
+            ret_dt = datetime.datetime.fromisoformat(st["return_at"])
+        except ValueError:
+            return False
+        resume_dt = ret_dt - datetime.timedelta(minutes=int(st.get("preheat_minutes", 0)))
+        now_dt = now or datetime.datetime.now()
+        if now_dt >= resume_dt:
+            logger.info("[Skill:HolidayMode] Return window reached (%s); resuming normal operation", st["return_at"])
+            await self.set_holiday_mode(enabled=False)
+            return True
+        return False
 
     # -------------------------------------------------------------------------
     # Skill 3: Early Start Preheating & Adaptive Thermal Learning

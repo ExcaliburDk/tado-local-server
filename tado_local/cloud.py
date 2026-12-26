@@ -230,6 +230,10 @@ class TadoCloudAPI:
         self.static_interval_hours: int = self.DEFAULT_STATIC_INTERVAL_HOURS
         self.sync_devices_on_dynamic: bool = True
         self.calls_reserve: Optional[int] = None
+        self.night_economy_enabled: bool = False
+        self.night_start: str = "23:00"
+        self.night_end: str = "06:00"
+        self.night_interval_minutes: int = 0
         self.last_dynamic_sync: float = 0.0
         self.last_static_sync: float = 0.0
         self._sync_wakeup_event: Optional[asyncio.Event] = None
@@ -251,9 +255,19 @@ class TadoCloudAPI:
         self.rate_limit: RateLimitInfo = RateLimitInfo()
 
     def _ensure_schema(self):
-        """Ensure the cloud API tables exist."""
+        """Ensure the cloud API tables and Night Economy columns exist."""
         conn = sqlite3.connect(self.db_path)
         conn.executescript(CLOUD_SCHEMA)
+        for stmt in (
+            "ALTER TABLE tado_cloud_settings ADD COLUMN night_economy_enabled BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN night_start TEXT NOT NULL DEFAULT '23:00'",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN night_end TEXT NOT NULL DEFAULT '06:00'",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN night_interval_minutes INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
         conn.close()
 
@@ -597,14 +611,25 @@ class TadoCloudAPI:
             cursor = conn.execute(
                 """
                 SELECT auto_sync_enabled, dynamic_interval_minutes, static_interval_hours,
-                       sync_devices_on_dynamic, calls_reserve
+                       sync_devices_on_dynamic, calls_reserve,
+                       night_economy_enabled, night_start, night_end, night_interval_minutes
                 FROM tado_cloud_settings
                 WHERE id = 1
                 """
             )
             row = cursor.fetchone()
             if row:
-                auto_enabled, dyn_min, stat_hr, sync_dev, reserve = row
+                (
+                    auto_enabled,
+                    dyn_min,
+                    stat_hr,
+                    sync_dev,
+                    reserve,
+                    night_en,
+                    night_start,
+                    night_end,
+                    night_int,
+                ) = row
                 self.auto_sync_enabled = bool(auto_enabled)
                 self.dynamic_interval_minutes = max(
                     self.MIN_DYNAMIC_INTERVAL_MINUTES,
@@ -616,10 +641,57 @@ class TadoCloudAPI:
                 )
                 self.sync_devices_on_dynamic = bool(sync_dev)
                 self.calls_reserve = int(reserve) if reserve is not None else None
+                self.night_economy_enabled = bool(night_en)
+                self.night_start = self._normalize_hhmm(night_start, "23:00")
+                self.night_end = self._normalize_hhmm(night_end, "06:00")
+                self.night_interval_minutes = max(0, min(1440, int(night_int or 0)))
         except sqlite3.OperationalError:
             pass
         finally:
             conn.close()
+
+    @staticmethod
+    def _normalize_hhmm(val: Optional[str], default: str = "23:00") -> str:
+        """Normalize a HH:MM clock string cleanly."""
+        if not val or ":" not in str(val):
+            return default
+        try:
+            h_s, m_s = str(val).strip().split(":", 1)
+            h = max(0, min(23, int(h_s)))
+            m = max(0, min(59, int(m_s)))
+            return f"{h:02d}:{m:02d}"
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _hhmm_to_minutes(hhmm: str) -> int:
+        h_s, m_s = hhmm.split(":", 1)
+        return int(h_s) * 60 + int(m_s)
+
+    def _night_window_hours(self) -> float:
+        """Return duration in hours of the configured Night Economy window (0.0 if disabled)."""
+        if not self.night_economy_enabled:
+            return 0.0
+        s = self._hhmm_to_minutes(self.night_start)
+        e = self._hhmm_to_minutes(self.night_end)
+        if s == e:
+            return 0.0
+        mins = (1440 - s + e) if s > e else (e - s)
+        return mins / 60.0
+
+    def is_in_night_economy_window(self, now: Optional[datetime] = None) -> bool:
+        """Return True when Night Economy is enabled and the clock falls inside its window."""
+        if not self.night_economy_enabled:
+            return False
+        now_dt = now or datetime.now()
+        cur = now_dt.hour * 60 + now_dt.minute
+        s = self._hhmm_to_minutes(self.night_start)
+        e = self._hhmm_to_minutes(self.night_end)
+        if s == e:
+            return False
+        if s > e:
+            return cur >= s or cur < e
+        return s <= cur < e
 
     def get_sync_settings(self) -> Dict[str, Any]:
         """Return current cloud sync schedule settings."""
@@ -629,6 +701,10 @@ class TadoCloudAPI:
             'static_interval_hours': self.static_interval_hours,
             'sync_devices_on_dynamic': self.sync_devices_on_dynamic,
             'calls_reserve': self.calls_reserve,
+            'night_economy_enabled': self.night_economy_enabled,
+            'night_start': self.night_start,
+            'night_end': self.night_end,
+            'night_interval_minutes': self.night_interval_minutes,
         }
 
     def update_sync_settings(
@@ -639,8 +715,12 @@ class TadoCloudAPI:
         sync_devices_on_dynamic: Optional[bool] = None,
         calls_reserve: Optional[int] = None,
         clear_calls_reserve: bool = False,
+        night_economy_enabled: Optional[bool] = None,
+        night_start: Optional[str] = None,
+        night_end: Optional[str] = None,
+        night_interval_minutes: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Update and persist cloud sync interval and budget settings."""
+        """Update and persist cloud sync interval, reserve, and Night Economy settings."""
         if auto_sync_enabled is not None:
             self.auto_sync_enabled = bool(auto_sync_enabled)
         if dynamic_interval_minutes is not None:
@@ -659,6 +739,14 @@ class TadoCloudAPI:
             self.calls_reserve = None
         elif calls_reserve is not None:
             self.calls_reserve = max(0, int(calls_reserve))
+        if night_economy_enabled is not None:
+            self.night_economy_enabled = bool(night_economy_enabled)
+        if night_start is not None:
+            self.night_start = self._normalize_hhmm(night_start, self.night_start)
+        if night_end is not None:
+            self.night_end = self._normalize_hhmm(night_end, self.night_end)
+        if night_interval_minutes is not None:
+            self.night_interval_minutes = max(0, min(1440, int(night_interval_minutes)))
 
         conn = sqlite3.connect(self.db_path)
         try:
@@ -666,15 +754,21 @@ class TadoCloudAPI:
                 """
                 INSERT INTO tado_cloud_settings (
                     id, auto_sync_enabled, dynamic_interval_minutes,
-                    static_interval_hours, sync_devices_on_dynamic, calls_reserve, updated_at
+                    static_interval_hours, sync_devices_on_dynamic, calls_reserve,
+                    night_economy_enabled, night_start, night_end, night_interval_minutes,
+                    updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(id) DO UPDATE SET
                     auto_sync_enabled = excluded.auto_sync_enabled,
                     dynamic_interval_minutes = excluded.dynamic_interval_minutes,
                     static_interval_hours = excluded.static_interval_hours,
                     sync_devices_on_dynamic = excluded.sync_devices_on_dynamic,
                     calls_reserve = excluded.calls_reserve,
+                    night_economy_enabled = excluded.night_economy_enabled,
+                    night_start = excluded.night_start,
+                    night_end = excluded.night_end,
+                    night_interval_minutes = excluded.night_interval_minutes,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -683,6 +777,10 @@ class TadoCloudAPI:
                     self.static_interval_hours,
                     1 if self.sync_devices_on_dynamic else 0,
                     self.calls_reserve,
+                    1 if self.night_economy_enabled else 0,
+                    self.night_start,
+                    self.night_end,
+                    self.night_interval_minutes,
                 ),
             )
             conn.commit()
@@ -780,10 +878,17 @@ class TadoCloudAPI:
         max_syncs_raw = int(available_raw // calls_per_dynamic_sync)
         max_syncs_safe = int(available_safe // calls_per_dynamic_sync)
 
-        raw_min_interval = math.ceil(1440.0 / max_syncs_raw) if max_syncs_raw > 0 else None
-        safe_min_interval = math.ceil(1440.0 / max_syncs_safe) if max_syncs_safe > 0 else None
+        night_hours = self._night_window_hours()
+        day_hours = max(0.0, 24.0 - night_hours)
+        raw_min_interval = math.ceil((day_hours * 60.0) / max_syncs_raw) if (max_syncs_raw > 0 and day_hours > 0) else None
+        safe_min_interval = math.ceil((day_hours * 60.0) / max_syncs_safe) if (max_syncs_safe > 0 and day_hours > 0) else None
 
-        configured_syncs_per_day = round(1440.0 / self.dynamic_interval_minutes, 1) if self.auto_sync_enabled else 0.0
+        if not self.auto_sync_enabled:
+            configured_syncs_per_day = 0.0
+        else:
+            day_syncs = (day_hours * 60.0) / self.dynamic_interval_minutes
+            night_syncs = ((night_hours * 60.0) / self.night_interval_minutes) if (night_hours > 0 and self.night_interval_minutes > 0) else 0.0
+            configured_syncs_per_day = round(day_syncs + night_syncs, 1)
         configured_dynamic_calls_per_day = round(configured_syncs_per_day * calls_per_dynamic_sync, 1)
         configured_total_calls_per_day = round(
             (configured_dynamic_calls_per_day + static_calls_per_day) if self.auto_sync_enabled else 0.0,
@@ -839,6 +944,8 @@ class TadoCloudAPI:
                 'headroom_calls_raw': round(daily_quota - configured_total_calls_per_day, 1),
                 'headroom_calls_safe': round(daily_quota - effective_reserve - configured_total_calls_per_day, 1),
                 'status': budget_status,
+                'night_economy_active_now': self.is_in_night_economy_window(),
+                'night_hours': round(night_hours, 1),
                 'next_dynamic_sync_in_seconds': next_dynamic_in,
                 'last_dynamic_sync_at': self.last_dynamic_sync if self.last_dynamic_sync > 0 else None,
                 'last_static_sync_at': self.last_static_sync if self.last_static_sync > 0 else None,
@@ -883,7 +990,18 @@ class TadoCloudAPI:
                         pass
                     continue
 
-                dynamic_interval = max(self.MIN_DYNAMIC_INTERVAL_MINUTES, self.dynamic_interval_minutes) * 60
+                if self.is_in_night_economy_window():
+                    if self.night_interval_minutes <= 0:
+                        logger.debug("Skipping cloud sync — Night Economy window (%s–%s) active", self.night_start, self.night_end)
+                        try:
+                            await asyncio.wait_for(self._sync_wakeup_event.wait(), timeout=900)
+                            self._sync_wakeup_event.clear()
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                    dynamic_interval = max(self.MIN_DYNAMIC_INTERVAL_MINUTES, self.night_interval_minutes) * 60
+                else:
+                    dynamic_interval = max(self.MIN_DYNAMIC_INTERVAL_MINUTES, self.dynamic_interval_minutes) * 60
                 static_interval = max(self.MIN_STATIC_INTERVAL_HOURS, self.static_interval_hours) * 3600
                 current_time = time.time()
 

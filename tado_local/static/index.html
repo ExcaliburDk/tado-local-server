@@ -1095,6 +1095,7 @@
 
             const mockState = {
                 away: { is_away: false, away_temp: 16.0 },
+                holiday: { enabled: false, holiday_temp: 15.0, return_at: null, preheat_minutes: 60 },
                 zones: [
                     { zone_id: 1, name: 'Living Room', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 20.6, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 45, estimated_valve_position: 42, cloud_valve_position: 44, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.8, minutes_per_degree: 33, sample_count: 18, max_preheat_minutes: 120, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 1, is_exercising: false }, heating_stats: { today_minutes: 145, last_24h_minutes: 210, week_minutes: 980 }, limits: { zone_id: 1, min_temp: 16.0, max_temp: 24.0, child_lock: false }, manual_override: null },
                     { zone_id: 2, name: 'Office', zone_type: 'HEATING', local_schedule_enabled: true, local_schedule_blocks: 19, window_open_time: 30, state: { cur_temp_c: 21.2, target_temp_c: 21.0, mode: 1, cur_heating: 1, hum_perc: 46, estimated_valve_position: 20, cloud_valve_position: 32, battery_low: false }, thermal_profile: { heating_rate_c_per_hour: 1.4, minutes_per_degree: 43, sample_count: 14, max_preheat_minutes: 180, adaptive_enabled: true }, valve_exercise: { days_inactive: 0, exercise_count: 2, is_exercising: false }, heating_stats: { today_minutes: 112, last_24h_minutes: 185, week_minutes: 840 }, limits: { zone_id: 2, min_temp: null, max_temp: null, child_lock: false }, manual_override: null },
@@ -1119,7 +1120,7 @@
                     care_protect: { icon: '🛡️', name: 'Care & Protect Diagnostics', enabled: true, description: 'Flags stuck valves, low batteries, or stalled heating.', config: {} }
                 },
                 cloudSync: {
-                    settings: { auto_sync_enabled: true, dynamic_interval_minutes: 240, static_interval_hours: 24, sync_devices_on_dynamic: true, calls_reserve: null },
+                    settings: { auto_sync_enabled: true, dynamic_interval_minutes: 240, static_interval_hours: 24, sync_devices_on_dynamic: true, calls_reserve: null, night_economy_enabled: false, night_start: '23:00', night_end: '06:00', night_interval_minutes: 0 },
                     quota: { daily_quota: 100, remaining_calls: 88 },
                     equipment: { zone_count: 7, device_count: 7, cloud_zones_count: 1 }
                 }
@@ -1157,7 +1158,7 @@
                         }
                     });
                 }
-                if (p === '/zones') return jsonResp({ homes: [{ name: 'Test Home (Demo)' }], zones: mockState.zones, away_mode: mockState.away });
+                if (p === '/zones') return jsonResp({ homes: [{ name: 'Test Home (Demo)' }], zones: mockState.zones, away_mode: mockState.away, holiday_mode: mockState.holiday });
                 if (p === '/devices') return jsonResp({ devices: mockState.devices });
 
                 let m;
@@ -1282,6 +1283,18 @@
                     mockState.away.is_away = !!body.is_away;
                     return jsonResp(mockState.away);
                 }
+                if (p === '/api/skills/holiday') {
+                    if (method === 'POST') {
+                        mockState.holiday = {
+                            enabled: !!body.enabled,
+                            holiday_temp: body.holiday_temp || 15.0,
+                            return_at: body.clear_return_at || !body.enabled ? null : (body.return_at ?? mockState.holiday.return_at),
+                            preheat_minutes: body.preheat_minutes ?? mockState.holiday.preheat_minutes
+                        };
+                        if (mockState.holiday.enabled) mockState.away.is_away = false;
+                    }
+                    return jsonResp(mockState.holiday);
+                }
                 if (p === '/api/cloud/sync') {
                     if (method === 'POST') {
                         mockState.cloudSync.settings = {
@@ -1289,7 +1302,11 @@
                             dynamic_interval_minutes: body.dynamic_interval_minutes || 240,
                             static_interval_hours: body.static_interval_hours || 24,
                             sync_devices_on_dynamic: !!body.sync_devices_on_dynamic,
-                            calls_reserve: body.clear_calls_reserve ? null : body.calls_reserve
+                            calls_reserve: body.clear_calls_reserve ? null : body.calls_reserve,
+                            night_economy_enabled: !!body.night_economy_enabled,
+                            night_start: body.night_start || '23:00',
+                            night_end: body.night_end || '06:00',
+                            night_interval_minutes: parseInt(body.night_interval_minutes || 0, 10)
                         };
                     }
                     return jsonResp(mockState.cloudSync);
@@ -1364,6 +1381,7 @@
         let allDevices = [];
         let statusData = null;
         let currentAwayStatus = null;
+        let currentHolidayStatus = null;
         let cloudBudgetData = null;
         let expandedZoneId = null;
         let activeFilter = 'all';
@@ -1467,8 +1485,11 @@
                 const data = await zonesRes.json();
                 zones = data.zones || [];
 
-                if (data.away_mode) {
-                    currentAwayStatus = data.away_mode;
+                if (data.holiday_mode) {
+                    currentHolidayStatus = data.holiday_mode;
+                }
+                if (data.away_mode || data.holiday_mode) {
+                    currentAwayStatus = data.away_mode || currentAwayStatus;
                     updateAwayButton(currentAwayStatus);
                 }
 
@@ -1653,7 +1674,9 @@
                 const ac = zone.air_comfort || {};
                 const ov = zone.manual_override;
                 let hintHtml = '';
-                if (zone.open_window_active) {
+                if (zone.offline) {
+                    hintHtml = `<div class="room-hint alert">📡 Offline · Will auto-recover when back</div>`;
+                } else if (zone.open_window_active) {
                     const mins = zone.open_window_remaining ? ` (${Math.ceil(zone.open_window_remaining / 60)}m)` : '';
                     hintHtml = `<div class="room-hint alert">🪟 Window open · Heating paused${mins}</div>`;
                 } else if (zone.valve_exercise_active) {
@@ -2114,6 +2137,9 @@
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openSkillsSheet()">
                         <span>⚡ Skills &amp; Diagnostics (Early Start, Open Window, Flush)</span><span>→</span>
+                    </button>
+                    <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openHolidaySheet()">
+                        <span>✈️ Holiday Mode (Setback &amp; Auto-Return)</span><span>→</span>
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openCloudSyncSheet()">
                         <span>☁️ Cloud Sync &amp; Daily API Budget</span><span>→</span>
@@ -3187,6 +3213,28 @@
                         <span>Custom daily reserve (empty = auto)</span>
                         <input id="cs-reserve" type="number" min="0" max="50000" placeholder="Auto" value="${s.calls_reserve !== null && s.calls_reserve !== undefined ? s.calls_reserve : ''}" class="m3-input m3-input-sm" style="width:92px;" oninput="recalcCloudBudget()">
                     </div>
+                </div>
+
+                <div class="sheet-section">
+                    <div class="sheet-row">
+                        <div>
+                            <span style="font-weight:700;">🌙 Night Economy Window</span>
+                            <div style="font-size:11px; color:var(--m3-on-surface-variant);">Pause or slow Cloud syncs overnight to save API quota for daytime.</div>
+                        </div>
+                        <label class="m3-switch">
+                            <input type="checkbox" id="cs-night-enabled" ${s.night_economy_enabled ? 'checked' : ''} onchange="recalcCloudBudget()">
+                            <span class="m3-switch-track"></span>
+                        </label>
+                    </div>
+                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                        <label style="font-size:12px;">From <input id="cs-night-start" type="time" value="${escapeHtml(s.night_start || '23:00')}" class="m3-input m3-input-sm" oninput="recalcCloudBudget()"></label>
+                        <label style="font-size:12px;">To <input id="cs-night-end" type="time" value="${escapeHtml(s.night_end || '06:00')}" class="m3-input m3-input-sm" oninput="recalcCloudBudget()"></label>
+                        <select id="cs-night-interval" class="m3-select m3-input-sm" onchange="recalcCloudBudget()">
+                            <option value="0" ${Number(s.night_interval_minutes || 0)===0?'selected':''}>Pause completely</option>
+                            <option value="360" ${Number(s.night_interval_minutes)===360?'selected':''}>Slow (every 6h)</option>
+                            <option value="720" ${Number(s.night_interval_minutes)===720?'selected':''}>Slow (every 12h)</option>
+                        </select>
+                    </div>
                     <div id="cs-budget-box" class="budget-box status-safe"></div>
                 </div>
 
@@ -3205,6 +3253,10 @@
             const statHr = Math.max(1, Math.min(168, parseInt(document.getElementById('cs-stat-hr').value, 10) || 24));
             const syncDev = document.getElementById('cs-sync-dev').checked;
             const resStr = document.getElementById('cs-reserve').value.trim();
+            const nightEn = document.getElementById('cs-night-enabled')?.checked;
+            const nightStart = document.getElementById('cs-night-start')?.value || '23:00';
+            const nightEnd = document.getElementById('cs-night-end')?.value || '06:00';
+            const nightInt = parseInt(document.getElementById('cs-night-interval')?.value || '0', 10);
 
             document.querySelectorAll('[data-preset]').forEach(btn => {
                 btn.classList.toggle('active', parseInt(btn.dataset.preset, 10) === dynMin);
@@ -3219,11 +3271,21 @@
             const autoReserve = (eq.cloud_zones_count || 0) * 2 + (eq.device_count || 0) + Math.max(5, Math.round(dailyQuota * 0.10));
             const reserve = resStr !== '' ? Math.max(0, parseInt(resStr, 10) || 0) : autoReserve;
 
+            const toMin = (t) => { const [h, m] = t.split(':').map(n => parseInt(n, 10) || 0); return h * 60 + m; };
+            let nightHrs = 0;
+            if (nightEn && nightStart !== nightEnd) {
+                const sm = toMin(nightStart), em = toMin(nightEnd);
+                nightHrs = ((sm > em) ? (1440 - sm + em) : (em - sm)) / 60.0;
+            }
+            const dayHrs = Math.max(0, 24 - nightHrs);
+
             const maxRaw = Math.floor(Math.max(0, dailyQuota - statPerDay) / callsDyn);
             const maxSafe = Math.floor(Math.max(0, dailyQuota - statPerDay - reserve) / callsDyn);
-            const minSafeMin = maxSafe > 0 ? Math.max(5, Math.ceil(1440 / maxSafe)) : null;
+            const minSafeMin = (maxSafe > 0 && dayHrs > 0) ? Math.max(5, Math.ceil((dayHrs * 60) / maxSafe)) : null;
 
-            const syncsPerDay = autoEnabled ? Math.round((1440 / dynMin) * 10) / 10 : 0;
+            const daySyncs = dayHrs * (60 / dynMin);
+            const nightSyncs = (nightHrs > 0 && nightInt > 0) ? nightHrs * (60 / nightInt) : 0;
+            const syncsPerDay = autoEnabled ? Math.round((daySyncs + nightSyncs) * 10) / 10 : 0;
             const totalPerDay = autoEnabled ? Math.round((syncsPerDay * callsDyn + statPerDay) * 10) / 10 : 0;
 
             let status = 'safe', label = '✅ Safe';
@@ -3235,8 +3297,8 @@
             const box = document.getElementById('cs-budget-box');
             box.className = `budget-box status-${status}`;
             box.innerHTML = `
-                <div><strong>${label}: ~${totalPerDay} / ${dailyQuota} calls/day</strong> (${syncsPerDay} syncs × ${callsDyn} + ${statPerDay} static)</div>
-                <div style="margin-top:4px; color:var(--m3-on-surface-variant);">Reserve: ${reserve} calls/day (${eq.cloud_zones_count || 0} Tado zones, ${eq.device_count || 0} devices) · Safe down to every <strong>${minSafeMin || '—'} min</strong> (hard max ${maxRaw}/day).</div>
+                <div><strong>${label}: ~${totalPerDay} / ${dailyQuota} calls/day</strong> (${syncsPerDay} syncs × ${callsDyn} + ${statPerDay} static${nightEn ? ` · 🌙 ${nightHrs.toFixed(1)}h night economy` : ''})</div>
+                <div style="margin-top:4px; color:var(--m3-on-surface-variant);">Reserve: ${reserve} calls/day (${eq.cloud_zones_count || 0} Tado zones, ${eq.device_count || 0} devices) · Safe down to every <strong>${minSafeMin || '—'} min</strong> daytime (hard max ${maxRaw}/day).</div>
             `;
         }
 
@@ -3255,7 +3317,11 @@
                         static_interval_hours: parseInt(document.getElementById('cs-stat-hr').value, 10) || 24,
                         sync_devices_on_dynamic: document.getElementById('cs-sync-dev').checked,
                         clear_calls_reserve: resStr === '',
-                        calls_reserve: resStr !== '' ? parseInt(resStr, 10) : null
+                        calls_reserve: resStr !== '' ? parseInt(resStr, 10) : null,
+                        night_economy_enabled: document.getElementById('cs-night-enabled')?.checked,
+                        night_start: document.getElementById('cs-night-start')?.value || '23:00',
+                        night_end: document.getElementById('cs-night-end')?.value || '06:00',
+                        night_interval_minutes: parseInt(document.getElementById('cs-night-interval')?.value || '0', 10)
                     })
                 });
                 if (!res.ok) throw new Error('Could not save settings');
@@ -3278,6 +3344,12 @@
             const icon = document.getElementById('away-toggle-icon');
             const txt = document.getElementById('away-toggle-text');
             if (!btn) return;
+            if (currentHolidayStatus && currentHolidayStatus.enabled) {
+                btn.className = 'm3-btn-tonal';
+                icon.textContent = '✈️';
+                txt.textContent = `Holiday (${currentHolidayStatus.holiday_temp || 15}°)`;
+                return;
+            }
             const isAway = !!(awayStatus && awayStatus.is_away);
             btn.className = isAway ? 'm3-btn-tonal' : 'm3-btn-outlined';
             icon.textContent = isAway ? '🚶' : '🏠';
@@ -3285,6 +3357,10 @@
         }
 
         async function toggleAwayMode() {
+            if (currentHolidayStatus && currentHolidayStatus.enabled) {
+                openHolidaySheet();
+                return;
+            }
             const curAway = !!(currentAwayStatus && currentAwayStatus.is_away);
             try {
                 const res = await fetch('/api/skills/away', {
@@ -3299,6 +3375,71 @@
                     showSuccess(data.is_away ? `Away Mode active (${data.away_temp}°C)` : 'Welcome Home — schedules resumed');
                     await loadZones();
                 }
+            } catch (e) { showError(e.message); }
+        }
+
+        async function openHolidaySheet() {
+            openSheet('holiday', 'Vacation & Frost Protection', '✈️ Holiday Mode', () => openHolidaySheet());
+            const body = document.getElementById('sheet-body');
+            try {
+                const res = await fetch('/api/skills/holiday');
+                if (res.ok) currentHolidayStatus = await res.json();
+            } catch (e) {}
+            const h = currentHolidayStatus || { enabled: false, holiday_temp: 15.0, return_at: '', preheat_minutes: 60 };
+            const returnVal = h.return_at ? String(h.return_at).slice(0, 16) : '';
+            body.innerHTML = `
+                <div class="sheet-section" style="font-size:13px;">
+                    <div>Hold all rooms at a low vacation / frost-protection temperature while away, and automatically resume local schedules when returning home.</div>
+                </div>
+                <div class="sheet-section">
+                    <div class="sheet-row">
+                        <span>Holiday Setback Temperature</span>
+                        <select id="hol-temp" class="m3-select m3-input-sm">
+                            ${[10,12,14,15,16,17,18].map(t => `<option value="${t}" ${Number(h.holiday_temp || 15)===t?'selected':''}>${t}.0 °C</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="sheet-row">
+                        <span>Return Date &amp; Time (optional)</span>
+                        <input id="hol-return" type="datetime-local" class="m3-input m3-input-sm" value="${escapeHtml(returnVal)}">
+                    </div>
+                    <div class="sheet-row">
+                        <span>Resume Schedules Before Return</span>
+                        <select id="hol-preheat" class="m3-select m3-input-sm">
+                            ${[0,30,60,120,180].map(m => `<option value="${m}" ${Number(h.preheat_minutes || 0)===m?'selected':''}>${m === 0 ? 'At return time' : m + ' min before'}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    ${h.enabled
+                        ? `<button class="m3-btn-tonal" style="flex:1;" onclick="saveHolidayMode(true)">✓ Update Holiday</button>
+                           <button class="m3-btn-filled" style="flex:1;" onclick="saveHolidayMode(false)">🏠 End Holiday &amp; Resume</button>`
+                        : `<button class="m3-btn-filled" style="flex:1;" onclick="saveHolidayMode(true)">✈️ Activate Holiday Mode</button>`}
+                </div>
+            `;
+        }
+
+        async function saveHolidayMode(enabled) {
+            const tempEl = document.getElementById('hol-temp');
+            const retEl = document.getElementById('hol-return');
+            const preEl = document.getElementById('hol-preheat');
+            const returnAt = (retEl && retEl.value) ? retEl.value : null;
+            try {
+                const res = await fetch('/api/skills/holiday', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        enabled,
+                        holiday_temp: tempEl ? parseFloat(tempEl.value) : 15.0,
+                        return_at: enabled ? returnAt : null,
+                        clear_return_at: !returnAt || !enabled,
+                        preheat_minutes: preEl ? parseInt(preEl.value, 10) : 0
+                    })
+                });
+                if (!res.ok) throw new Error(await res.text());
+                currentHolidayStatus = await res.json();
+                await loadZones();
+                showSuccess(enabled ? `✈️ Holiday Mode active (${currentHolidayStatus.holiday_temp}°C)` : '🏠 Welcome back — Holiday ended');
+                closeSheet();
             } catch (e) { showError(e.message); }
         }
 

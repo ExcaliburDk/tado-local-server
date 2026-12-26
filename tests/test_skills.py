@@ -498,3 +498,81 @@ class TestSkillsManager:
         assert stats[1]["today_minutes"] == 45
         assert stats[1]["last_24h_minutes"] == 75
         assert stats[1]["week_minutes"] == 75
+
+    @pytest.mark.asyncio
+    async def test_holiday_mode_setback_and_auto_return(self, skills_db, mock_api):
+        """Holiday mode sets frost setback and auto-resumes schedules before return_at."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        mock_api.skills_manager = mgr
+        scheduler = LocalScheduler(mock_api, skills_db)
+        mock_api.scheduler = scheduler
+        scheduler.save_zone_schedule(
+            zone_id=1,
+            blocks=[{"day_of_week": -1, "start_time": "07:00", "target_temperature": 21.0}],
+            enabled=True,
+        )
+
+        ret = "2026-12-28T16:00:00"
+        res = await mgr.set_holiday_mode(True, holiday_temp=14.5, return_at=ret, preheat_minutes=60)
+        assert res["enabled"] is True
+        assert res["holiday_temp"] == 14.5
+        assert mock_api.set_zone_temperature.await_count >= 1
+
+        # While still in holiday before resume window (14:00), scheduler stays paused
+        mock_api.set_zone_temperature.reset_mock()
+        assert await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 28, 14, 0, 0)) is None
+        mock_api.set_zone_temperature.assert_not_awaited()
+
+        # At 15:05 (within 60m preheat window before 16:00 return), holiday ends & schedule resumes
+        applied = await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 28, 15, 5, 0))
+        assert applied == 21.0
+        assert mgr.get_holiday_status()["enabled"] is False
+
+    def test_cloud_night_economy_window_and_budget(self, skills_db):
+        """Night Economy window handles overnight wrap and adjusts daily API call budget."""
+        import datetime
+        from tado_local.cloud import TadoCloudAPI
+
+        cloud = TadoCloudAPI(skills_db)
+        cloud.update_sync_settings(
+            auto_sync_enabled=True,
+            dynamic_interval_minutes=60,
+            static_interval_hours=24,
+            sync_devices_on_dynamic=False,
+            night_economy_enabled=True,
+            night_start="23:00",
+            night_end="06:00",
+            night_interval_minutes=0,
+        )
+
+        assert cloud.is_in_night_economy_window(datetime.datetime(2026, 12, 26, 23, 30)) is True
+        assert cloud.is_in_night_economy_window(datetime.datetime(2026, 12, 26, 2, 15)) is True
+        assert cloud.is_in_night_economy_window(datetime.datetime(2026, 12, 26, 14, 0)) is False
+
+        budget = cloud.calculate_sync_budget()
+        # 17 daytime hours at 60m interval = 17 syncs/day instead of 24
+        assert budget["calculation"]["night_hours"] == 7.0
+        assert budget["calculation"]["configured_syncs_per_day"] == 17.0
+
+    @pytest.mark.asyncio
+    async def test_offline_trv_recovery_reapplies_schedule(self, skills_db):
+        """When an offline device starts responding again, scheduler re-applies its zone target."""
+        from tado_local.api import TadoLocalAPI
+
+        api = TadoLocalAPI(skills_db)
+        api.state_manager.device_info_cache = {10: {"device_id": 10, "zone_id": 1, "name": "Living Thermostat"}}
+        api.state_manager.zone_cache = {1: {"zone_id": 1, "name": "Living Room", "leader_device_id": 10}}
+        api.scheduler.get_zone_schedule = MagicMock(return_value={"zone_id": 1, "enabled": True, "blocks": []})
+        api.scheduler.evaluate_zone = AsyncMock(return_value=21.0)
+
+        api.mark_device_offline(10, reason="null value", min_misses=2)
+        assert 10 not in api.offline_devices
+        api.mark_device_offline(10, reason="null value", min_misses=2)
+        assert 10 in api.offline_devices
+
+        await api._recover_device_if_needed(10, zone_id=1)
+        assert 10 not in api.offline_devices
+        api.scheduler.evaluate_zone.assert_awaited_once_with(1, force=True)
