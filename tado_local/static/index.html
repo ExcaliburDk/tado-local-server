@@ -1006,9 +1006,12 @@
     <div id="sheet-backdrop" class="sheet-backdrop">
         <div class="sheet-panel">
             <div class="sheet-header">
-                <div>
-                    <div class="sheet-kicker" id="sheet-kicker">Tado Local</div>
-                    <h2 class="sheet-title" id="sheet-title">Details</h2>
+                <div style="display:flex; align-items:flex-start; gap:10px; min-width:0;">
+                    <button id="sheet-back-btn" class="m3-icon-btn" style="display:none; width:34px; height:34px; margin-top:2px;" onclick="goSheetBack()" title="Back">←</button>
+                    <div style="min-width:0;">
+                        <div class="sheet-kicker" id="sheet-kicker">Tado Local</div>
+                        <h2 class="sheet-title" id="sheet-title">Details</h2>
+                    </div>
                 </div>
                 <button class="m3-icon-btn" onclick="closeSheet()" title="Close">✕</button>
             </div>
@@ -2034,13 +2037,42 @@
         }
 
         // =========================================================
-        // Sheet Container Helpers
+        // Sheet Container Helpers (with Back Navigation Stack)
         // =========================================================
-        function openSheet(type, kicker, title) {
+        let sheetHistory = [];
+        let currentSheetEntry = null;
+        let isNavigatingSheetBack = false;
+
+        function updateSheetBackButton() {
+            const btn = document.getElementById('sheet-back-btn');
+            if (btn) btn.style.display = sheetHistory.length > 0 ? 'inline-flex' : 'none';
+        }
+
+        function openSheet(type, kicker, title, openerFn = null) {
+            if (!isNavigatingSheetBack && currentSheetEntry && activeSheetType && currentSheetEntry.type !== type) {
+                sheetHistory.push(currentSheetEntry);
+            }
+            isNavigatingSheetBack = false;
             activeSheetType = type;
+            currentSheetEntry = openerFn ? { type, opener: openerFn } : null;
             document.getElementById('sheet-kicker').textContent = kicker;
             document.getElementById('sheet-title').textContent = title;
+            updateSheetBackButton();
             document.getElementById('sheet-backdrop').classList.add('open');
+        }
+
+        function goSheetBack() {
+            if (sheetHistory.length === 0) return;
+            if (historyChart) {
+                historyChart.destroy();
+                historyChart = null;
+            }
+            const prev = sheetHistory.pop();
+            updateSheetBackButton();
+            if (prev && typeof prev.opener === 'function') {
+                isNavigatingSheetBack = true;
+                prev.opener();
+            }
         }
 
         function closeSheet() {
@@ -2049,6 +2081,9 @@
                 historyChart = null;
             }
             activeSheetType = null;
+            sheetHistory = [];
+            currentSheetEntry = null;
+            updateSheetBackButton();
             document.getElementById('sheet-backdrop').classList.remove('open');
         }
 
@@ -2065,7 +2100,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.0', 'Menu & System Controls');
+            openSheet('menu', 'Tado Local v2.0', 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = `
                 ${isDemoMode ? `
@@ -2367,7 +2402,7 @@
                 wizardState.targetZoneIds = new Set(localIds.length ? localIds : zones.map(z => z.zone_id));
             }
             if (!wizardState.sourceZoneId && zones.length > 0) wizardState.sourceZoneId = zones[0].zone_id;
-            openSheet('wizard', 'Schedule & Bulk Deploy Guide', `Step ${step} of 4`);
+            openSheet('wizard', 'Schedule & Bulk Deploy Guide', `Step ${step} of 4`, () => openWizardSheet(wizardState.step));
             renderWizardBody();
         }
 
@@ -2478,7 +2513,7 @@
                 <div class="progress-track"><div class="progress-fill" style="width:${wizardState.step * 25}%;"></div></div>
                 ${contentHtml}
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding-top:10px; border-top:1px solid var(--m3-outline-variant);">
-                    <button class="m3-btn-outlined" onclick="${wizardState.step > 1 ? 'wizardState.step--; renderWizardBody();' : 'closeSheet()'}">${wizardState.step > 1 ? '← Back' : 'Cancel'}</button>
+                    <button class="m3-btn-outlined" onclick="${wizardState.step > 1 ? 'wizardState.step--; renderWizardBody();' : (sheetHistory.length > 0 ? 'goSheetBack()' : 'closeSheet()')}">${(wizardState.step > 1 || sheetHistory.length > 0) ? '← Back' : 'Cancel'}</button>
                     <button class="m3-btn-filled" id="wiz-next-btn" onclick="${wizardState.step < 4 ? 'wizardState.step++; renderWizardBody();' : 'executeWizardDeploy()'}">${wizardState.step < 4 ? 'Next →' : `✓ Deploy to ${wizardState.targetZoneIds.size} Room(s)`}</button>
                 </div>
             `;
@@ -2561,7 +2596,7 @@
         // Built-in Guides Hub (4 Guides)
         // =========================================================
         function openGuidesSheet() {
-            openSheet('guides', 'Built-in Guides', 'How-to & Wizards');
+            openSheet('guides', 'Built-in Guides', 'How-to & Wizards', () => openGuidesSheet());
             const tadoZones = zones.filter(z => !z.local_schedule_enabled);
             document.getElementById('sheet-body').innerHTML = `
                 <button class="m3-btn-tonal" style="justify-content:space-between;padding:14px 16px;text-align:left;" onclick="openWizardSheet(1)">
@@ -2598,7 +2633,7 @@
         function openMigrateSheet(zoneId) {
             const z = zones.find(x => x.zone_id === zoneId) || zones[0];
             if (!z) return;
-            openSheet('migrate', 'Guide · 3 Steps', `Move ${z.name} to Local Server`);
+            openSheet('migrate', 'Guide · 3 Steps', `Move ${z.name} to Local Server`, () => openMigrateSheet(z.zone_id));
             const tadoList = zones.filter(x => !x.local_schedule_enabled);
             document.getElementById('sheet-body').innerHTML = `
                 ${tadoList.length > 1 ? `
@@ -2635,7 +2670,7 @@
         }
 
         function openEarlyStartGuideSheet() {
-            openSheet('early_guide', 'Guide · Adaptive Preheat', 'Room Heating Speeds & Caps');
+            openSheet('early_guide', 'Guide · Adaptive Preheat', 'Room Heating Speeds & Caps', () => openEarlyStartGuideSheet());
             const sorted = [...zones].sort((a, b) => {
                 const ra = (a.thermal_profile || {}).heating_rate_c_per_hour || 1.5;
                 const rb = (b.thermal_profile || {}).heating_rate_c_per_hour || 1.5;
@@ -2689,7 +2724,7 @@
             const zone = zones.find(z => z.zone_id === zoneId);
             if (!zone) return;
 
-            openSheet('room', zone.local_schedule_enabled ? '🏠 Local Server' : '☁️ Tado Server', zone.name);
+            openSheet('room', zone.local_schedule_enabled ? '🏠 Local Server' : '☁️ Tado Server', zone.name, () => openRoomSheet(zoneId, activeRoomTab));
             if (!zoneScheduleCache[zoneId]) await fetchZoneSchedule(zoneId);
             if (zoneScheduleCache[zoneId]) loadBlocksIntoEditor(zoneScheduleCache[zoneId]);
             renderRoomSheetBody();
@@ -2984,7 +3019,7 @@
         // Skills Sheet
         // =========================================================
         async function openSkillsSheet() {
-            openSheet('skills', 'Automation & Protection', '⚡ Skills & Diagnostics');
+            openSheet('skills', 'Automation & Protection', '⚡ Skills & Diagnostics', () => openSkillsSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Loading skills…</div>';
             try {
@@ -3085,7 +3120,7 @@
         // Cloud Sync & Daily Quota Sheet
         // =========================================================
         async function openCloudSyncSheet() {
-            openSheet('cloud', 'Tado Cloud & API Budget', '☁️ Cloud Sync Settings');
+            openSheet('cloud', 'Tado Cloud & API Budget', '☁️ Cloud Sync Settings', () => openCloudSyncSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Loading Cloud Sync budget…</div>';
             try {
