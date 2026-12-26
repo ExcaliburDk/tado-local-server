@@ -381,6 +381,7 @@ class TestSkillsManager:
         import datetime
         from tado_local.scheduler import LocalScheduler
 
+        mock_api.skills_manager = None
         scheduler = LocalScheduler(mock_api, skills_db)
         scheduler.save_zone_schedule(
             zone_id=1,
@@ -417,6 +418,7 @@ class TestSkillsManager:
         import datetime
         from tado_local.scheduler import LocalScheduler
 
+        mock_api.skills_manager = None
         scheduler = LocalScheduler(mock_api, skills_db)
         scheduler.save_zone_schedule(
             zone_id=1,
@@ -486,7 +488,7 @@ class TestSkillsManager:
         )
         for dt, st in samples:
             conn.execute(
-                "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state) VALUES (1, ?, ?)",
+                "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state) VALUES (10, ?, ?)",
                 (dt.strftime("%Y%m%d%H%M%S"), st),
             )
         conn.commit()
