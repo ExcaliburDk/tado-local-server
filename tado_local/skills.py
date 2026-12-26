@@ -1305,6 +1305,9 @@ class SkillsManager:
         """Track heating start time to detect heating stall anomalies."""
         if not zone_id:
             return
+        if not self.is_skill_enabled(SKILL_CARE_PROTECT):
+            self.heating_start_times.pop(zone_id, None)
+            return
         now = time.time()
         if cur_heating == 1 and current_temp is not None:
             if zone_id not in self.heating_start_times:
@@ -1327,13 +1330,23 @@ class SkillsManager:
         low_batteries = []
         now = time.time()
 
+        if not self.is_skill_enabled(SKILL_CARE_PROTECT):
+            return {
+                "status": "disabled",
+                "enabled": False,
+                "anomalies": [],
+                "low_batteries": [],
+                "total_issues": 0,
+            }
+
         if not self.api or not self.api.state_manager:
-            return {"status": "ok", "anomalies": [], "low_batteries": []}
+            return {"status": "ok", "enabled": True, "anomalies": [], "low_batteries": []}
 
         skill = self.get_skill(SKILL_CARE_PROTECT)
         config = skill["config"] if skill else {}
         timeout_min = int(config.get("anomaly_timeout_minutes", 60))
         min_rise = float(config.get("min_temp_increase", 0.2))
+        low_batt_thresh = int(config.get("low_battery_threshold", 15))
 
         # Check heating stall anomalies
         for zone_id, entry in list(self.heating_start_times.items()):
@@ -1361,7 +1374,7 @@ class SkillsManager:
             battery_state = cur_state.get("battery_state")
             battery_level = cur_state.get("battery_level")
 
-            if battery_state == "LOW" or (battery_level is not None and battery_level < 15):
+            if battery_state == "LOW" or (battery_level is not None and battery_level < low_batt_thresh):
                 anomalies.append({
                     "device_id": dev_id,
                     "name": dev.get("name"),
@@ -1379,6 +1392,7 @@ class SkillsManager:
         status = "warning" if anomalies else "ok"
         return {
             "status": status,
+            "enabled": True,
             "anomalies": anomalies,
             "low_batteries": low_batteries,
             "total_issues": len(anomalies),

@@ -186,6 +186,27 @@ class TestSkillsManager:
         assert diag_warn["status"] == "warning"
         assert len(diag_warn["anomalies"]) >= 1
 
+        # Disabled skill suppresses diagnostics and stall tracking
+        mgr.check_heating_stall(1, cur_heating=1, current_temp=19.0)
+        assert 1 in mgr.heating_start_times
+        mgr.set_skill_enabled(SKILL_CARE_PROTECT, False)
+        mgr.check_heating_stall(1, cur_heating=1, current_temp=19.0)
+        assert 1 not in mgr.heating_start_times
+        diag_off = mgr.get_diagnostics()
+        assert diag_off["status"] == "disabled"
+        assert diag_off["anomalies"] == []
+
+        # Re-enabled skill honors custom low_battery_threshold
+        mgr.set_skill_enabled(SKILL_CARE_PROTECT, True)
+        mgr.update_skill_config(SKILL_CARE_PROTECT, {"low_battery_threshold": 25})
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "battery_state": "NORMAL",
+            "battery_level": 20,
+        })
+        diag_custom = mgr.get_diagnostics()
+        assert diag_custom["status"] == "warning"
+        assert len(diag_custom["low_batteries"]) >= 1
+
     def test_adaptive_thermal_learning_realtime(self, skills_db):
         mgr = SkillsManager(skills_db)
 

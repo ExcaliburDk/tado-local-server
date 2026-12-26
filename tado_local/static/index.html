@@ -951,7 +951,7 @@
                 <div class="brand-wrap">
                     <div class="brand-title-row">
                         <span class="brand-title" id="home-name">Tado Local</span>
-                        <span class="version-pill" id="version-badge">v2.1.1</span>
+                        <span class="version-pill" id="version-badge">v2.1.2</span>
                         <button id="demo-mode-badge" class="version-pill" style="display:none; background:var(--m3-secondary-container); color:var(--m3-on-secondary-container); border:none; cursor:pointer;" onclick="exitDemoMode()" title="Click to exit Test Mode and return to Bridge Setup">🧪 Test Mode · Exit</button>
                     </div>
                     <div class="brand-sub" id="header-sub">Loading rooms &amp; status…</div>
@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.1.1</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.1.2</span>
             </div>
         </footer>
     </div>
@@ -1150,7 +1150,7 @@
                 if (p === '/setup/status') return jsonResp({ status: 'ready', message: 'Test Mode Active', logs: [] });
                 if (p === '/status') {
                     return jsonResp({
-                        version: '2.1.1-test',
+                        version: '2.1.2-test',
                         cloud_api: {
                             authenticated: true,
                             authentication_required: false,
@@ -1277,6 +1277,8 @@
                     if (m[1] === 'air_comfort') {
                         const thr = Number(mockState.skills.air_comfort.config.mold_risk_humidity || 70);
                         mockState.zones.forEach(z => { z.air_comfort = body.enabled ? evalAir(z.state.cur_temp_c, z.state.hum_perc, thr) : null; });
+                    } else if (m[1] === 'away_mode' && !body.enabled) {
+                        mockState.away.is_away = false;
                     }
                     return jsonResp({ ok: true });
                 }
@@ -1585,7 +1587,10 @@
                         parts.push(cadence);
                     }
                     if (c.rate_limit && c.rate_limit.granted_calls && c.rate_limit.remaining_calls !== null && c.rate_limit.remaining_calls !== undefined) {
-                        parts.push(`${c.rate_limit.remaining_calls}/${c.rate_limit.granted_calls} API`);
+                        const rem = Number(c.rate_limit.remaining_calls);
+                        const total = Number(c.rate_limit.granted_calls);
+                        const used = Math.max(0, total - rem);
+                        parts.push(`${rem} API left (${used}/${total} used)`);
                     }
                 } else if (c.authentication_required && c.verification_uri) {
                     subEl.innerHTML = `${escapeHtml(parts.join(' · '))}${parts.length ? ' · ' : ''}<a href="${escapeHtml(c.verification_uri)}" target="_blank" style="color:var(--m3-tado);font-weight:700;">Authenticate Tado Cloud</a>`;
@@ -2132,7 +2137,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.1.1', 'Menu & System Controls', () => openMenuSheet());
+            openSheet('menu', 'Tado Local v2.1.2', 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = `
                 ${isDemoMode ? `
@@ -3114,9 +3119,13 @@
                         `;
                     } else if (k === 'care_protect') {
                         const anomalies = diagRes.anomalies || [];
-                        extra = anomalies.length
-                            ? anomalies.map(a => `<div style="font-size:12px;color:var(--m3-warning);">• ${escapeHtml(a.zone_name || 'System')}: ${escapeHtml(a.issue || '')}</div>`).join('')
-                            : `<div style="font-size:12px;color:var(--m3-success);">✓ All circuits and batteries normal.</div>`;
+                        if (!s.enabled) {
+                            extra = `<div style="font-size:12px;color:var(--m3-on-surface-variant);">⏸️ Diagnostics paused while Care &amp; Protect is disabled.</div>`;
+                        } else {
+                            extra = anomalies.length
+                                ? anomalies.map(a => `<div style="font-size:12px;color:var(--m3-warning);">• ${escapeHtml(a.zone_name || 'System')}: ${escapeHtml(a.issue || '')}</div>`).join('')
+                                : `<div style="font-size:12px;color:var(--m3-success);">✓ All circuits and batteries normal.</div>`;
+                        }
                     }
                     return `
                         <div class="sheet-section">
@@ -3150,6 +3159,7 @@
                 if (res.ok) {
                     showSuccess(`Skill ${skillId} ${enabled ? 'enabled' : 'disabled'}`);
                     await loadZones();
+                    if (activeSheetType === 'skills') await openSkillsSheet();
                 }
             } catch (e) { showError(e.message); }
         }
@@ -3164,6 +3174,7 @@
                 if (res.ok) {
                     showSuccess('Skill configuration updated');
                     await loadZones();
+                    if (activeSheetType === 'skills') await openSkillsSheet();
                 }
             } catch (e) { showError(e.message); }
         }
@@ -3192,15 +3203,21 @@
             const q = data.quota || {};
             const eq = data.equipment || {};
 
+            const dailyQ = Number(q.daily_quota || 100);
+            const hasRem = q.remaining_calls !== null && q.remaining_calls !== undefined;
+            const remCalls = hasRem ? Number(q.remaining_calls) : null;
+            const usedCalls = remCalls !== null ? Math.max(0, dailyQ - remCalls) : null;
+
             document.getElementById('sheet-body').innerHTML = `
                 <div class="stats-mini-grid">
                     <div class="stat-mini-card">
                         <div class="stat-mini-label">Daily Quota</div>
-                        <div class="stat-mini-val">${q.daily_quota || 100} / day</div>
+                        <div class="stat-mini-val">${dailyQ} / day</div>
                     </div>
                     <div class="stat-mini-card">
-                        <div class="stat-mini-label">Remaining</div>
-                        <div class="stat-mini-val">${q.remaining_calls !== null && q.remaining_calls !== undefined ? q.remaining_calls : '—'}</div>
+                        <div class="stat-mini-label">API Calls Left</div>
+                        <div class="stat-mini-val">${remCalls !== null ? `${remCalls} left` : '—'}</div>
+                        ${usedCalls !== null ? `<div style="font-size:11px; color:var(--m3-on-surface-variant); margin-top:2px;">${usedCalls} used today</div>` : ''}
                     </div>
                     <div class="stat-mini-card">
                         <div class="stat-mini-label">Connected Gear</div>

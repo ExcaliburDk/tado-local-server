@@ -1970,6 +1970,20 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         if not skills:
             raise HTTPException(status_code=503, detail="Skills manager not available")
         try:
+            if not request.enabled:
+                if skill_id == "open_window":
+                    for zid in list(getattr(skills, 'window_saved_states', {}).keys()):
+                        await skills.restore_open_window(zid)
+                elif skill_id == "away_mode" and skills.get_away_status().get("is_away"):
+                    await skills.set_away_mode(False)
+                elif skill_id == "valve_exercise":
+                    batch_task = getattr(skills, 'valve_exercise_batch_task', None)
+                    has_active = bool(getattr(skills, 'valve_exercise_active', None))
+                    if has_active or (batch_task and not batch_task.done()):
+                        await skills.cancel_valve_exercise()
+                elif skill_id == "care_protect":
+                    skills.heating_start_times.clear()
+
             return skills.set_skill_enabled(skill_id, request.enabled)
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
