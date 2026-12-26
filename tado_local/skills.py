@@ -499,6 +499,7 @@ class SkillsManager:
         setback_temp: float,
         saved_states: Dict[int, Dict[str, Any]],
         label: str,
+        skip_zone_id: Optional[int] = None,
     ):
         """Shared helper to snapshot zone targets on setback or restore schedules/targets on exit."""
         if not self.api or not self.api.state_manager:
@@ -523,6 +524,9 @@ class SkillsManager:
         logger.info(f"[Skill:{label}] Deactivating setback (restoring schedules / previous targets)")
         scheduler = getattr(self.api, "scheduler", None)
         for zone_id in list(zones.keys()):
+            if skip_zone_id is not None and zone_id == skip_zone_id:
+                saved_states.pop(zone_id, None)
+                continue
             is_sched = False
             if scheduler and hasattr(scheduler, "get_zone_schedule"):
                 try:
@@ -602,6 +606,7 @@ class SkillsManager:
         return_at: Optional[str] = None,
         clear_return_at: bool = False,
         preheat_minutes: Optional[int] = None,
+        skip_zone_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Enable or disable Holiday Mode with optional return date/time auto-resume."""
         skill = self.get_skill(SKILL_AWAY_MODE)
@@ -631,7 +636,9 @@ class SkillsManager:
         self.update_skill_config(SKILL_AWAY_MODE, updates)
 
         if enabled != was_enabled or (enabled and holiday_temp is not None):
-            await self._apply_or_restore_setback_mode(bool(enabled), temp, self.away_saved_states, "HolidayMode")
+            await self._apply_or_restore_setback_mode(
+                bool(enabled), temp, self.away_saved_states, "HolidayMode", skip_zone_id=skip_zone_id
+            )
 
         if self.api and hasattr(self.api, "broadcast_event"):
             await self.api.broadcast_event({
@@ -643,7 +650,9 @@ class SkillsManager:
 
         return self.get_holiday_status()
 
-    async def check_and_expire_holiday(self, now: Optional[datetime.datetime] = None) -> bool:
+    async def check_and_expire_holiday(
+        self, now: Optional[datetime.datetime] = None, skip_zone_id: Optional[int] = None
+    ) -> bool:
         """Automatically end Holiday Mode once return_at (minus preheat lead) is reached."""
         st = self.get_holiday_status(now=now)
         if not st["enabled"] or not st["return_at"]:
@@ -656,7 +665,7 @@ class SkillsManager:
         now_dt = now or datetime.datetime.now()
         if now_dt >= resume_dt:
             logger.info("[Skill:HolidayMode] Return window reached (%s); resuming normal operation", st["return_at"])
-            await self.set_holiday_mode(enabled=False)
+            await self.set_holiday_mode(enabled=False, skip_zone_id=skip_zone_id)
             return True
         return False
 

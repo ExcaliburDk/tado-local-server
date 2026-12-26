@@ -541,7 +541,8 @@ class LocalScheduler:
         if skills:
             if hasattr(skills, "check_and_expire_holiday"):
                 try:
-                    await skills.check_and_expire_holiday(now=now)
+                    if await skills.check_and_expire_holiday(now=now, skip_zone_id=zone_id):
+                        force = True
                 except Exception:
                     pass
             if hasattr(skills, "get_holiday_status"):

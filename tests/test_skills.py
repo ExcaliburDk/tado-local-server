@@ -531,12 +531,12 @@ class TestSkillsManager:
         assert applied == 21.0
         assert mgr.get_holiday_status()["enabled"] is False
 
-    def test_cloud_night_economy_window_and_budget(self, skills_db):
+    def test_cloud_night_economy_window_and_budget(self, skills_db, mock_api):
         """Night Economy window handles overnight wrap and adjusts daily API call budget."""
         import datetime
         from tado_local.cloud import TadoCloudAPI
 
-        cloud = TadoCloudAPI(skills_db)
+        cloud = TadoCloudAPI(skills_db, tado_api=mock_api)
         cloud.update_sync_settings(
             auto_sync_enabled=True,
             dynamic_interval_minutes=60,
