@@ -328,3 +328,49 @@ class TestSkillsManager:
         assert DeviceStateManager.estimate_valve_position(1, 20.0, 21.0) == 60
         # >= 2.0°C deficit -> 100%
         assert DeviceStateManager.estimate_valve_position(1, 18.5, 21.0) == 100
+
+    @pytest.mark.asyncio
+    async def test_scheduler_early_start_does_not_oscillate(self, skills_db, mock_api):
+        """Regression test: Early Start must not revert to prior block on subsequent ticks."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        mock_api.skills_manager = mgr
+
+        scheduler = LocalScheduler(mock_api, skills_db)
+        scheduler.save_zone_schedule(
+            zone_id=1,
+            blocks=[
+                {"day_of_week": -1, "start_time": "05:00", "target_temperature": 19.0},
+                {"day_of_week": -1, "start_time": "07:00", "target_temperature": 21.0},
+            ],
+            enabled=True,
+        )
+
+        # Simulate 06:35 with room at 19.5°C (within 30m default lookahead, deficit 1.5°C)
+        t1 = datetime.datetime(2026, 12, 26, 6, 35, 0)
+        res1 = await scheduler.evaluate_zone(1, now=t1)
+        assert res1 == 21.0
+        mock_api.set_zone_temperature.assert_awaited_once_with(1, 21.0)
+
+        # Next 25s tick: must NOT revert to 19.0°C
+        mock_api.set_zone_temperature.reset_mock()
+        t2 = datetime.datetime(2026, 12, 26, 6, 35, 25)
+        res2 = await scheduler.evaluate_zone(1, now=t2)
+        assert res2 is None
+        mock_api.set_zone_temperature.assert_not_awaited()
+
+        # Even if radiator warmth temporarily reduces deficit below min_temp_deficit (20.7°C),
+        # keep Early Start latched until 07:00 block starts
+        mock_api.state_manager.get_current_state = MagicMock(return_value={"current_temperature": 20.7})
+        t3 = datetime.datetime(2026, 12, 26, 6, 40, 0)
+        res3 = await scheduler.evaluate_zone(1, now=t3)
+        assert res3 is None
+        mock_api.set_zone_temperature.assert_not_awaited()
+
+        # At 07:00 block start, transition cleanly to the 07:00 active block
+        t4 = datetime.datetime(2026, 12, 26, 7, 0, 0)
+        res4 = await scheduler.evaluate_zone(1, now=t4)
+        assert res4 == 21.0
+        mock_api.set_zone_temperature.assert_awaited_once_with(1, 21.0)

@@ -38,8 +38,8 @@ class LocalScheduler:
         self.db_path = db_path
         self.task: Optional[asyncio.Task] = None
         self.is_running: bool = False
-        # Track the last applied block per zone: zone_id -> (day_of_week, start_time, target_temperature)
-        self.last_applied_block: Dict[int, Tuple[int, str, float]] = {}
+        # Track the last applied block per zone: zone_id -> (day_of_week, start_time, ...)
+        self.last_applied_block: Dict[int, Tuple[Any, ...]] = {}
 
     async def start(self):
         """Start the background scheduler evaluation loop."""
@@ -367,7 +367,12 @@ class LocalScheduler:
 
         return None
 
-    async def evaluate_zone(self, zone_id: int, force: bool = False) -> Optional[float]:
+    async def evaluate_zone(
+        self,
+        zone_id: int,
+        force: bool = False,
+        now: Optional[datetime.datetime] = None,
+    ) -> Optional[float]:
         """
         Check and apply the scheduled temperature for a single zone if active and changed.
         Returns the applied temperature if a change was made, or None otherwise.
@@ -404,9 +409,25 @@ class LocalScheduler:
             # Check Early Start if next block is approaching
             if hasattr(skills, "check_early_start"):
                 try:
-                    next_info = self.get_next_block(zone_id)
+                    early_enabled = (
+                        not hasattr(skills, "is_skill_enabled")
+                        or skills.is_skill_enabled("early_start", zone_id=zone_id)
+                    )
+                    next_info = self.get_next_block(zone_id, now=now) if early_enabled else None
                     if next_info:
                         next_block, minutes_until = next_info
+                        early_key = (
+                            next_block["day_of_week"],
+                            next_block["start_time"],
+                            "early_start",
+                            next_block["target_temperature"],
+                        )
+                        # Once Early Start has started preheating for this upcoming block, keep it
+                        # latched until the block begins instead of falling back to the prior block
+                        # on the next tick or aborting mid-preheat if sensor warmth shrinks deficit.
+                        if not force and self.last_applied_block.get(zone_id) == early_key:
+                            return None
+
                         zone_info = self.api.state_manager.zone_cache.get(zone_id, {}) if (self.api and hasattr(self.api, "state_manager") and self.api.state_manager) else {}
                         leader_id = zone_info.get("leader_device_id")
                         cur_state = self.api.state_manager.get_current_state(leader_id) if (leader_id and self.api and self.api.state_manager) else {}
@@ -426,10 +447,11 @@ class LocalScheduler:
                                     if success:
                                         self.last_applied_block[zone_id] = early_key
                                         return preheat_temp
+                                return None
                 except Exception as e:
                     logger.debug(f"[LocalScheduler] Early start check skipped: {e}")
 
-        active_block = self.get_active_block(zone_id)
+        active_block = self.get_active_block(zone_id, now=now)
         if not active_block:
             return None
 
