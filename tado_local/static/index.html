@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#ff7b2e">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
     <title>Tado Local</title>
     <style>
         /* Light theme (default) */
@@ -1973,6 +1976,489 @@
         .cloud-budget-box.status-paused {
             border-left: 4px solid #94a3b8;
         }
+
+        /* =========================================================
+           Mobile & Touch Usability Enhancements
+           ========================================================= */
+        html,
+        body {
+            max-width: 100%;
+            overflow-x: clip;
+            -webkit-text-size-adjust: 100%;
+        }
+
+        body {
+            padding:
+                max(12px, env(safe-area-inset-top))
+                max(12px, env(safe-area-inset-right))
+                max(18px, env(safe-area-inset-bottom))
+                max(12px, env(safe-area-inset-left));
+        }
+
+        button,
+        .zone-card,
+        .switch-toggle-label,
+        .schedule-day-btn,
+        .cloud-preset-btn {
+            -webkit-tap-highlight-color: transparent;
+            touch-action: manipulation;
+        }
+
+        .away-toggle-btn,
+        .skills-header-btn {
+            white-space: nowrap;
+        }
+
+        .pill-badge {
+            max-width: 100%;
+        }
+
+        .diag-item,
+        .device-row {
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .zone-card-header {
+            flex-wrap: nowrap;
+            align-items: flex-start;
+        }
+
+        .zone-title {
+            flex: 1;
+            min-width: 0;
+            overflow-wrap: break-word;
+        }
+
+        .btn-card-blink {
+            flex-shrink: 0;
+        }
+
+        @media (hover: none) {
+            .zone-card:hover,
+            .schedule-button:hover,
+            .btn:hover,
+            .btn-card-blink:hover,
+            .temp-button:hover,
+            .mode-button:hover,
+            .away-toggle-btn:hover,
+            .skills-header-btn:hover,
+            .window-toggle:hover,
+            .theme-toggle:hover {
+                transform: none;
+            }
+        }
+
+        @media (max-width: 900px) and (min-width: 651px) {
+            .header {
+                flex-wrap: wrap;
+                gap: 10px;
+            }
+            .header-center {
+                gap: 8px;
+            }
+        }
+
+        @media (max-width: 650px) {
+            body {
+                padding:
+                    max(10px, env(safe-area-inset-top))
+                    max(10px, env(safe-area-inset-right))
+                    max(16px, env(safe-area-inset-bottom))
+                    max(10px, env(safe-area-inset-left));
+            }
+
+            /* Header: clean 3-row mobile stack so title and controls never collide */
+            .header {
+                flex-wrap: wrap;
+                padding: 12px;
+                gap: 10px;
+                border-radius: 14px;
+                margin-bottom: 12px;
+            }
+            .header-left {
+                order: 1;
+                flex: 1 1 100%;
+                min-width: 0;
+            }
+            .header-left h1 {
+                font-size: 20px;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .header-right {
+                order: 2;
+                flex: 1 1 100%;
+                display: flex;
+                flex-wrap: wrap;
+                justify-content: flex-start;
+                gap: 8px;
+            }
+            .away-toggle-btn,
+            .skills-header-btn {
+                flex: 1 1 auto;
+                justify-content: center;
+                min-height: 40px;
+                padding: 8px 10px;
+                font-size: 13px;
+            }
+            .window-toggle,
+            .theme-toggle {
+                min-width: 40px;
+                min-height: 40px;
+                padding: 6px 9px;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                flex-shrink: 0;
+            }
+            .header-center {
+                order: 3;
+                flex: 1 1 100%;
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 8px;
+                margin-top: 0;
+            }
+            .schedule-button {
+                width: 100%;
+                min-width: 0;
+                min-height: 44px;
+                padding: 6px 10px;
+                justify-content: center;
+                gap: 6px;
+            }
+            .schedule-button svg {
+                width: 24px;
+                height: 24px;
+                flex-shrink: 0;
+            }
+            .schedule-button h4 {
+                font-size: 12.5px;
+            }
+            .schedule-button div,
+            .schedule-button-label {
+                display: flex;
+                min-width: 0;
+            }
+
+            /* Status Bar: compact summary + 2x2 action grid */
+            .status-bar {
+                grid-template-columns: 1fr;
+                gap: 8px;
+                padding: 10px;
+                border-radius: 14px;
+                margin-bottom: 14px;
+            }
+            .status-item {
+                flex-wrap: wrap;
+                gap: 6px;
+                padding: 8px 10px;
+                font-size: 12.5px;
+                min-height: 36px;
+            }
+            .zone-source-split {
+                margin-left: 0;
+                flex-wrap: wrap;
+            }
+            .status-actions {
+                grid-column: auto;
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 8px;
+            }
+            .status-actions .btn {
+                min-height: 40px;
+                padding: 8px 8px;
+                font-size: 12px;
+                line-height: 1.2;
+            }
+
+            /* Zones Grid & Cards */
+            .zones-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 10px;
+                margin-bottom: 20px;
+            }
+            .zone-card {
+                min-height: 148px;
+                padding: 12px;
+                border-radius: 14px;
+            }
+            .zone-card-header {
+                align-items: flex-start;
+                gap: 4px;
+                margin-bottom: 6px;
+            }
+            .zone-title {
+                font-size: 13px;
+                letter-spacing: -0.025em;
+                min-width: 0;
+                overflow-wrap: break-word;
+            }
+            .btn-card-blink {
+                min-height: 26px;
+                padding: 3px 6px;
+                font-size: 10px;
+                flex-shrink: 0;
+            }
+            .zone-temp {
+                font-size: 36px;
+                margin: 2px 0 8px 0;
+            }
+            .zone-temp-decimal {
+                font-size: 24px;
+            }
+            .zone-temp-unit {
+                font-size: 18px;
+            }
+            .zone-pills-row {
+                gap: 4px;
+            }
+            .pill-badge {
+                font-size: 10.5px;
+                padding: 2px 7px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+
+            /* Modals: full-width / bottom-friendly sheet layout */
+            .modal {
+                align-items: flex-end;
+                padding: 0;
+            }
+            .modal-content,
+            .skills-modal-content {
+                width: 100%;
+                max-width: 100%;
+                max-height: 92dvh;
+                border-radius: 20px 20px 0 0;
+                border-bottom: none;
+                padding: 16px 14px calc(18px + env(safe-area-inset-bottom));
+                overflow-y: auto;
+                -webkit-overflow-scrolling: touch;
+            }
+            .modal-header-top {
+                align-items: flex-start;
+                gap: 8px;
+            }
+            .modal-title-wrap {
+                min-width: 0;
+                flex: 1;
+                gap: 6px;
+            }
+            .modal-title {
+                font-size: 18px;
+                line-height: 1.2;
+            }
+            .modal-header-actions {
+                flex-shrink: 0;
+            }
+            .modal-close-btn {
+                width: 38px;
+                height: 38px;
+                font-size: 16px;
+            }
+
+            /* Tabs inside zone modal */
+            .tabs {
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+                scrollbar-width: none;
+                gap: 4px;
+                margin-bottom: 12px;
+            }
+            .tabs::-webkit-scrollbar {
+                display: none;
+            }
+            .tab-button {
+                flex: 1 0 auto;
+                min-height: 38px;
+                padding: 6px 10px;
+                font-size: 12.5px;
+                white-space: nowrap;
+            }
+
+            /* Controls Tab */
+            .modal-grid-2col {
+                grid-template-columns: 1fr;
+                gap: 10px;
+            }
+            .control-group {
+                padding: 10px 12px;
+            }
+            .temp-button {
+                width: 46px;
+                height: 46px;
+                font-size: 22px;
+            }
+            .temp-display {
+                min-width: 78px;
+                font-size: 32px;
+            }
+            .mode-button {
+                min-height: 42px;
+                font-size: 13px;
+                padding: 6px 8px;
+            }
+            #schedule-on,
+            #schedule-off {
+                min-height: 38px;
+                font-size: 12.5px;
+            }
+            #modal-devices-list {
+                max-height: 180px;
+            }
+
+            /* Modal Action Buttons: wrap neatly with prominent primary action */
+            .action-buttons {
+                flex-wrap: wrap;
+                gap: 8px;
+                margin-top: 12px;
+            }
+            .action-buttons .btn {
+                flex: 1 1 calc(50% - 4px);
+                min-height: 44px;
+                padding: 8px 12px;
+                font-size: 14px;
+            }
+            .action-buttons .btn-primary {
+                flex: 1 1 100%;
+            }
+
+            /* Schedule Tab */
+            .schedule-overrule-box {
+                flex-direction: column;
+                align-items: stretch;
+                padding: 12px;
+                gap: 10px;
+            }
+            .schedule-overrule-title {
+                font-size: 13.5px;
+            }
+            .schedule-days-bar {
+                -webkit-overflow-scrolling: touch;
+                scrollbar-width: none;
+            }
+            .schedule-days-bar::-webkit-scrollbar {
+                display: none;
+            }
+            .schedule-day-btn {
+                min-height: 36px;
+                padding: 6px 12px;
+            }
+            .schedule-blocks-container {
+                max-height: 42dvh;
+                padding: 10px;
+            }
+            .schedule-blocks-header {
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+            .schedule-block-row {
+                flex-wrap: wrap;
+                gap: 8px;
+                padding: 10px;
+            }
+            .schedule-block-time {
+                flex: 1 1 auto;
+            }
+            .schedule-temp-control {
+                margin-left: auto;
+                gap: 6px;
+            }
+            .schedule-temp-btn {
+                width: 38px;
+                height: 38px;
+                font-size: 18px;
+            }
+            .schedule-block-delete {
+                min-width: 36px;
+                min-height: 38px;
+            }
+
+            /* Skills & Cloud Sync Modals + Zone Skills Tab */
+            .skill-card,
+            .skills-zone-card {
+                padding: 12px;
+            }
+            .skill-card-header,
+            .skills-zone-header {
+                align-items: flex-start;
+                gap: 8px;
+            }
+            .skill-config-row {
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+            .skill-config-row > span,
+            .skill-config-row > label {
+                flex: 1 1 180px;
+            }
+            .skills-zone-card > div[style*="display:flex"] {
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+            .cloud-stats-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 8px;
+            }
+            .cloud-preset-btn {
+                min-height: 36px;
+                padding: 6px 12px;
+            }
+
+            /* Prevent iOS Safari zoom on focus for inputs/selects */
+            input[type="text"],
+            input[type="number"],
+            input[type="time"],
+            select,
+            .schedule-time-input,
+            .skill-config-input,
+            .skill-config-select,
+            .history-select,
+            #setup-panel input {
+                font-size: 16px;
+                min-height: 40px;
+            }
+            .skill-config-input {
+                width: 96px;
+            }
+            .skill-config-select {
+                max-width: 100%;
+            }
+            .btn-sm {
+                min-height: 36px;
+                padding: 6px 12px;
+                font-size: 12.5px;
+            }
+
+            /* History Chart */
+            .chart-container {
+                height: 230px;
+            }
+
+            /* Footer */
+            .footer {
+                padding: 20px 10px;
+                margin-top: 24px;
+            }
+            .footer a {
+                margin: 0 8px;
+                display: inline-block;
+                padding: 4px 2px;
+            }
+        }
+
+        @media (max-width: 359px) {
+            .zones-grid,
+            .status-actions,
+            .cloud-stats-grid,
+            .header-center {
+                grid-template-columns: 1fr;
+            }
+        }
     </style>
     <svg aria-hidden="true" style="display:none;" id="svgdefs" version="2" xmlns="http://www.w3.org/2000/svg">
         <defs>
@@ -3070,7 +3556,7 @@
 
         function updateStatus(data) {
             const statusBar = document.getElementById('status-bar');
-            statusBar.style.display = 'flex';
+            statusBar.style.display = 'grid';
             
             document.getElementById('zone-count').textContent = data.count || 0;
 
@@ -4483,7 +4969,7 @@
                                 </select>
                             </div>
                             <div style="margin-top:8px;">
-                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:4px;">
                                     <span style="font-size:12px; font-weight:600; color:var(--text-secondary);">Learned Room Heating Speeds:</span>
                                     <button class="btn btn-secondary btn-sm" onclick="learnZoneThermalHistory(null)">📊 Learn from History</button>
                                 </div>
@@ -4554,7 +5040,7 @@
                                 </label>
                             </div>
                             <div style="margin-top:8px;">
-                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:4px;">
                                     <span style="font-size:12px; font-weight:600; color:var(--text-secondary);">Valve Activity Status:</span>
                                     ${anyActive
                                         ? `<button class="btn btn-primary btn-sm" onclick="cancelValveExercise(null)">⏹ Stop Exercise</button>`
