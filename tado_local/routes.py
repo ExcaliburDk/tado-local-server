@@ -847,10 +847,11 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             )
             if air_enabled and hasattr(skills, 'evaluate_zone_air_comfort'):
                 try:
-                    air_comfort = skills.evaluate_zone_air_comfort(
+                    raw_ac = skills.evaluate_zone_air_comfort(
                         state_summary.get('cur_temp_c'),
                         state_summary.get('hum_perc'),
                     )
+                    air_comfort = raw_ac if isinstance(raw_ac, dict) else None
                 except Exception:
                     air_comfort = None
 
@@ -916,16 +917,18 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         for zone in zones:
             zone['home_id'] = home_id
 
-        active_profile = (
+        raw_profile = (
             scheduler.get_active_schedule_profile()
             if (scheduler and hasattr(scheduler, 'get_active_schedule_profile'))
             else None
         )
-        outdoor_weather = (
+        active_profile = raw_profile if isinstance(raw_profile, dict) else None
+        raw_weather = (
             skills.get_weather_status()
             if (skills and hasattr(skills, 'get_weather_status'))
             else None
         )
+        outdoor_weather = raw_weather if isinstance(raw_weather, dict) else None
 
         return {
             'homes': homes,

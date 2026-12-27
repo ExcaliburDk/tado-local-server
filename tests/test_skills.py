@@ -631,6 +631,7 @@ class TestSkillsManager:
         import datetime
         from tado_local.scheduler import LocalScheduler
 
+        mock_api.skills_manager = None
         scheduler = LocalScheduler(mock_api, skills_db)
         conn = sqlite3.connect(skills_db)
         conn.execute("INSERT INTO zones (zone_id, name) VALUES (1, 'Living Room')")
