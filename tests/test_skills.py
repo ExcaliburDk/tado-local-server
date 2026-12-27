@@ -881,3 +881,168 @@ class TestSkillsManager:
         assert res_cal["handled"] is True
         assert res_cal["recommended_offset"] == -1.5
 
+    @pytest.mark.asyncio
+    async def test_optimal_stop_coasting_and_cooling_rate(self, skills_db, mock_api):
+        """Optimal Stop switches early to a cooler block when room cooling rate keeps comfort."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        scheduler = LocalScheduler(mock_api, skills_db)
+        mock_api.scheduler = scheduler
+        mock_api.skills_manager = mgr
+
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (1, 'Living Room', 10)")
+        conn.execute(
+            "INSERT INTO zone_thermal_profiles (zone_id, cooling_rate_c_per_hour, cooling_sample_count) VALUES (1, 0.4, 3)"
+        )
+        conn.commit()
+        conn.close()
+
+        # Room is already at 21.0°C (target 21.0 -> 18.0 at 21:30); at 21:10 (20m left),
+        # estimated drop = 0.4 * (20/60) = 0.13°C <= 0.2°C tolerance -> coast!
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "current_temperature": 21.0,
+            "target_temperature": 21.0,
+            "target_heating_cooling_state": 1,
+            "current_heating_cooling_state": 1,
+            "humidity": 50.0,
+            "window": 0,
+        })
+        scheduler.save_zone_schedule(
+            1,
+            [
+                {"day_of_week": -1, "start_time": "07:00", "target_temperature": 21.0},
+                {"day_of_week": -1, "start_time": "21:30", "target_temperature": 18.0},
+            ],
+            enabled=True,
+        )
+        now = datetime.datetime(2026, 12, 27, 21, 10)
+        res = await scheduler.evaluate_zone(1, now=now)
+        assert res == 18.0
+        assert 1 in mgr.optimal_stop_active
+        assert mgr.optimal_stop_active[1]["minutes_saved"] == 20
+        mock_api.set_zone_temperature.assert_awaited_once_with(1, 18.0)
+
+        # Next tick inside coast window stays latched without re-sending
+        mock_api.set_zone_temperature.reset_mock()
+        res2 = await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 27, 21, 12))
+        assert res2 is None
+        mock_api.set_zone_temperature.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_smart_valve_target_mode_local_homekit(self, skills_db, mock_api):
+        """Valve Target mode compensates over local HomeKit without writing TRV offset to Cloud."""
+        mgr = SkillsManager(skills_db, api=mock_api)
+        mgr.set_zone_external_config(
+            1,
+            ext_temp_enabled=True,
+            ext_temp_sensor="sensor.living_room_temp",
+            temp_threshold_c=0.5,
+            temp_cooldown_m=0,
+            valve_control_mode="valve_target",
+        )
+        # Desired room target 21.0, TRV reads 19.5, external room sensor reads 17.5 -> gap 3.5 -> 23.0°C
+        res = await mgr.handle_external_temperature_reading(1, external_temp=17.5)
+        assert res["handled"] is True
+        assert res["mode"] == "valve_target"
+        assert res["desired_target"] == 21.0
+        assert res["valve_target"] == 23.0
+        assert res["cloud_written"] is False
+        mock_api.set_zone_temperature.assert_awaited_with(1, 23.0, heating_enabled=True)
+
+    @pytest.mark.asyncio
+    async def test_away_schedule_per_room_presence_and_guest_mode(self, skills_db, mock_api):
+        """Separate Away schedule, per-room Occupied/Unoccupied presence, and Guest Mode interact cleanly."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        scheduler = LocalScheduler(mock_api, skills_db)
+        mock_api.scheduler = scheduler
+        mock_api.skills_manager = mgr
+
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (1, 'Living Room', 10)")
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (2, 'Guest Bedroom', 20)")
+        conn.commit()
+        conn.close()
+
+        scheduler.save_zone_schedule(1, [{"day_of_week": -1, "start_time": "07:00", "target_temperature": 21.0}], enabled=True, schedule_type="home")
+        scheduler.save_zone_schedule(1, [{"day_of_week": -1, "start_time": "07:00", "target_temperature": 17.5}], schedule_type="away", away_schedule_enabled=True)
+        scheduler.save_zone_schedule(2, [{"day_of_week": -1, "start_time": "07:00", "target_temperature": 20.5}], enabled=True, schedule_type="home")
+
+        # Mark zone 2 as guest exempt and enable Guest Mode while Away
+        await mgr.set_zone_presence(2, guest_exempt=True)
+        await mgr.set_guest_mode(True)
+        await mgr.set_away_mode(True, away_temp=15.0)
+
+        now = datetime.datetime(2026, 12, 27, 10, 0)
+        # Zone 1 follows its Away Schedule (17.5°C instead of flat 15.0°C)
+        mock_api.set_zone_temperature.reset_mock()
+        applied1 = await scheduler.evaluate_zone(1, force=True, now=now)
+        assert applied1 == 17.5
+
+        # Zone 2 stays on its Home Schedule (20.5°C) because Guest Mode + guest_exempt is active
+        applied2 = await scheduler.evaluate_zone(2, force=True, now=now)
+        assert applied2 == 20.5
+
+        # Per-room 'unoccupied' overrides Home mode cleanly
+        await mgr.set_away_mode(False)
+        await mgr.set_zone_presence(1, presence_mode="unoccupied", unoccupied_temp=15.5)
+        applied_unocc = await scheduler.evaluate_zone(1, force=True, now=now)
+        assert applied_unocc == 15.5
+
+    def test_actionable_insights_health_score_staleness_and_escalation(self, skills_db, mock_api):
+        """Insights compute 0-100 Health Score, enforce 4h staleness guard, and escalate persistent issues."""
+        import datetime
+
+        # Force zone 1 device offline -> 4h staleness / offline guard + low battery
+        mock_api.offline_devices = {10: 1000.0}
+        mock_api.state_manager.get_all_devices = MagicMock(return_value=[
+            {"device_id": 10, "name": "Living Thermostat", "zone_id": 1, "zone_name": "Living Room"},
+        ])
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "target_temperature": 21.0,
+            "current_temperature": 19.5,
+            "target_heating_cooling_state": 1,
+            "current_heating_cooling_state": 0,
+            "humidity": 80.0,
+            "battery_level": 10,
+            "battery_state": "LOW",
+        })
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        t0 = datetime.datetime(2026, 12, 20, 10, 0)
+        res1 = mgr.get_insights(now=t0)
+        assert res1["total_active"] >= 3  # battery_low, device_stale, mold_risk
+        assert 0 <= res1["health_score"] < 100
+        assert any(i["insight_type"] == "device_stale" for i in res1["insights"])
+        assert any(i["insight_type"] == "mold_risk" for i in res1["insights"])
+
+        # Simulate 4 days passing -> mold_risk and device_stale auto-escalate to critical
+        t4 = t0 + datetime.timedelta(days=4)
+        res2 = mgr.get_insights(now=t4)
+        stale_ins = next(i for i in res2["insights"] if i["insight_type"] == "device_stale")
+        assert stale_ins["severity"] == "critical"
+        assert stale_ins["escalated"] is True
+        assert res2["health_score"] <= res1["health_score"]
+
+    def test_action_guard_redundant_suppress(self, skills_db):
+        """Action Guard suppresses redundant writes when confirmed state matches and is fresh."""
+        import time
+        from tado_local.api import TadoLocalAPI
+
+        api = TadoLocalAPI(skills_db)
+        api.state_manager.current_state[10] = {
+            "target_temperature": 21.0,
+            "target_heating_cooling_state": 1,
+            "last_update": time.time(),
+        }
+        assert api.should_suppress_redundant_write(10, {"target_temperature": 21.0, "target_heating_cooling_state": 1}) is True
+        assert api.suppressed_writes == 1
+        assert api.should_suppress_redundant_write(10, {"target_temperature": 22.0, "target_heating_cooling_state": 1}) is False
+        assert api.suppressed_writes == 1
+
+

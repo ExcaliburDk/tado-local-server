@@ -2850,3 +2850,72 @@ class TestPurgeHistoryNow:
         data = response.json()
         assert data["success"] is True
         assert data["days"] == 365  # uses purge_history_days default of 365 when not set in config
+
+
+class TestTier1Routes:
+    """Tests for Tier 1 endpoints (Backup/Restore, CSV Export, Prometheus /metrics, Action Guard)."""
+
+    def test_backup_restore_export_and_prometheus_metrics(self, client, mock_api, test_db):
+        from tado_local.skills import SkillsManager
+        from tado_local.scheduler import LocalScheduler
+
+        mock_api.skills_manager = SkillsManager(test_db, api=mock_api)
+        mock_api.scheduler = LocalScheduler(mock_api, test_db)
+
+        # Configure a schedule and presence state before backing up
+        save_res = client.post(
+            "/zones/1/schedule",
+            json={
+                "enabled": True,
+                "schedule_type": "away",
+                "away_schedule_enabled": True,
+                "blocks": [{"day_of_week": -1, "start_time": "08:00", "target_temperature": 17.0}],
+            },
+        )
+        assert save_res.status_code == 200
+
+        pres_res = client.post("/zones/1/presence", json={"presence_mode": "occupied", "guest_exempt": True})
+        assert pres_res.status_code == 200
+        assert pres_res.json()["presence_mode"] == "occupied"
+        assert pres_res.json()["guest_exempt"] is True
+
+        # Insights & Guest endpoints
+        ins_res = client.get("/api/insights")
+        assert ins_res.status_code == 200
+        assert "health_score" in ins_res.json()
+
+        guest_res = client.post("/api/skills/guest", json={"enabled": True})
+        assert guest_res.status_code == 200
+        assert guest_res.json()["enabled"] is True
+
+        # Backup export
+        b_res = client.get("/api/backup")
+        assert b_res.status_code == 200
+        backup = b_res.json()
+        assert backup["backup_version"] == 1
+        assert len(backup["schedules"]) >= 1
+
+        # Clear schedule and restore from backup
+        client.post("/zones/1/presence", json={"presence_mode": "follow_home", "guest_exempt": False})
+        r_res = client.post("/api/restore", json=backup)
+        assert r_res.status_code == 200
+        assert r_res.json()["success"] is True
+
+        # Verify restored presence & away schedule
+        assert client.get("/zones/1/presence").json()["presence_mode"] == "occupied"
+        away_sched = client.get("/zones/1/schedule?schedule_type=away").json()
+        assert len(away_sched["blocks"]) == 1
+        assert away_sched["blocks"][0]["target_temperature"] == 17.0
+
+        # History export CSV & JSON
+        csv_res = client.get("/api/export/history?format=csv&hours=8760")
+        assert csv_res.status_code == 200
+        assert "timestamp_bucket,zone_id" in csv_res.text
+
+        # Prometheus /metrics endpoint
+        met_res = client.get("/metrics")
+        assert met_res.status_code == 200
+        assert "tado_local_up 1" in met_res.text
+        assert "tado_local_health_score" in met_res.text
+        assert "tado_local_zone_current_temperature_celsius" in met_res.text
+

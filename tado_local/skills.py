@@ -66,6 +66,7 @@ DEFAULT_SKILLS_META = {
         "default_config": {
             "is_away": False,
             "away_temp": 16.0,
+            "guest_mode": False,
             "resume_schedule_on_home": True,
             "clear_overrides_on_presence_change": True,
         },
@@ -82,6 +83,10 @@ DEFAULT_SKILLS_META = {
             "weather_compensation_enabled": True,
             "default_max_preheat": 120,
             "preheat_buffer_minutes": 5,
+            "optimal_stop_enabled": True,
+            "optimal_stop_max_lead_minutes": 45,
+            "optimal_stop_comfort_drop_c": 0.2,
+            "optimal_stop_min_drop_c": 0.5,
         },
     },
     SKILL_AIR_COMFORT: {
@@ -141,6 +146,8 @@ class SkillsManager:
         self.away_saved_states: Dict[int, Dict[str, Any]] = {}  # zone_id -> saved state
         self.heating_start_times: Dict[int, Dict[str, Any]] = {}  # zone_id -> {'time': ts, 'start_temp': temp}
         self.thermal_sessions: Dict[int, Dict[str, Any]] = {}  # zone_id -> active heating ramp session
+        self.cooling_sessions: Dict[int, Dict[str, Any]] = {}  # zone_id -> passive cooling ramp session
+        self.optimal_stop_active: Dict[int, Dict[str, Any]] = {}  # zone_id -> active optimal stop coasting info
         self.valve_exercise_active: Dict[int, Dict[str, Any]] = {}  # zone_id -> active valve flush metadata
         self.valve_exercise_batch_task: Optional[asyncio.Task] = None
         self._limit_enforce_cooldown: Dict[int, float] = {}
@@ -179,9 +186,35 @@ class SkillsManager:
                 apply_offset_to_cloud BOOLEAN NOT NULL DEFAULT 0,
                 local_temp_offset REAL,
                 last_offset_applied_at TIMESTAMP,
+                valve_control_mode TEXT NOT NULL DEFAULT 'offset',
+                valve_target_c REAL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS insight_history (
+                insight_key TEXT PRIMARY KEY,
+                zone_id INTEGER,
+                insight_type TEXT NOT NULL,
+                first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                resolved_at TIMESTAMP,
+                base_severity TEXT NOT NULL DEFAULT 'medium',
+                current_severity TEXT NOT NULL DEFAULT 'medium',
+                title TEXT,
+                summary TEXT
+            )
+        """)
+        for stmt in (
+            "ALTER TABLE zone_external_sensors ADD COLUMN valve_control_mode TEXT NOT NULL DEFAULT 'offset'",
+            "ALTER TABLE zone_external_sensors ADD COLUMN valve_target_c REAL",
+            "ALTER TABLE zone_thermal_profiles ADD COLUMN cooling_rate_c_per_hour REAL NOT NULL DEFAULT 0.5",
+            "ALTER TABLE zone_thermal_profiles ADD COLUMN cooling_sample_count INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         return conn
 
     def _ensure_default_skills(self):
@@ -529,7 +562,202 @@ class SkillsManager:
             "enabled": skill["enabled"] if skill else True,
             "is_away": bool(config.get("is_away", False)),
             "away_temp": float(config.get("away_temp", 16.0)),
+            "guest_mode": bool(config.get("guest_mode", False)),
         }
+
+    def get_guest_status(self) -> Dict[str, Any]:
+        """Return current Guest Mode status and per-zone guest exemptions."""
+        skill = self.get_skill(SKILL_AWAY_MODE)
+        config = skill["config"] if skill else {}
+        presence_map = self.get_all_zone_presence()
+        exempt_zones = [zid for zid, p in presence_map.items() if p.get("guest_exempt")]
+        return {
+            "enabled": bool(config.get("guest_mode", False)),
+            "guest_zone_ids": exempt_zones,
+            "zones": presence_map,
+        }
+
+    async def set_guest_mode(
+        self, enabled: bool, guest_zone_ids: Optional[List[int]] = None
+    ) -> Dict[str, Any]:
+        """Toggle Guest Mode (keeps guest_exempt rooms on their Home schedule even when Away)."""
+        self.update_skill_config(SKILL_AWAY_MODE, {"guest_mode": bool(enabled)})
+        if guest_zone_ids is not None:
+            id_set = {int(z) for z in guest_zone_ids}
+            conn = self._get_connection()
+            try:
+                rows = conn.execute("SELECT zone_id FROM zones").fetchall()
+                for r in rows:
+                    zid = int(r["zone_id"])
+                    conn.execute(
+                        "UPDATE zones SET guest_exempt = ? WHERE zone_id = ?",
+                        (1 if zid in id_set else 0, zid),
+                    )
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+            if self.api and getattr(self.api, "state_manager", None):
+                for zid, zinfo in self.api.state_manager.zone_cache.items():
+                    zinfo["guest_exempt"] = zid in id_set
+
+        away = self.get_away_status()
+        scheduler = getattr(self.api, "scheduler", None) if self.api else None
+        if away.get("is_away") and scheduler and hasattr(scheduler, "evaluate_all"):
+            await scheduler.evaluate_all(force=True)
+
+        if self.api and hasattr(self.api, "broadcast_event"):
+            await self.api.broadcast_event({"type": "skill_guest_mode", "enabled": bool(enabled)})
+
+        return self.get_guest_status()
+
+    def get_zone_presence(self, zone_id: int) -> Dict[str, Any]:
+        """Return per-room presence override configuration."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT zone_id, presence_mode, presence_updated_at, guest_exempt, unoccupied_temp FROM zones WHERE zone_id = ?",
+                (zone_id,),
+            ).fetchone()
+            if row:
+                return {
+                    "zone_id": int(row["zone_id"]),
+                    "presence_mode": row["presence_mode"] or "follow_home",
+                    "presence_updated_at": row["presence_updated_at"],
+                    "guest_exempt": bool(row["guest_exempt"]),
+                    "unoccupied_temp": float(row["unoccupied_temp"]) if row["unoccupied_temp"] is not None else None,
+                }
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        zcache = self.api.state_manager.zone_cache.get(zone_id, {}) if (self.api and getattr(self.api, "state_manager", None)) else {}
+        return {
+            "zone_id": zone_id,
+            "presence_mode": zcache.get("presence_mode", "follow_home"),
+            "presence_updated_at": zcache.get("presence_updated_at"),
+            "guest_exempt": bool(zcache.get("guest_exempt", False)),
+            "unoccupied_temp": zcache.get("unoccupied_temp"),
+        }
+
+    def get_all_zone_presence(self) -> Dict[int, Dict[str, Any]]:
+        """Return per-room presence settings for all known zones."""
+        res: Dict[int, Dict[str, Any]] = {}
+        zids = set()
+        if self.api and getattr(self.api, "state_manager", None) and getattr(self.api.state_manager, "zone_cache", None):
+            zids.update(self.api.state_manager.zone_cache.keys())
+        conn = self._get_connection()
+        try:
+            for r in conn.execute("SELECT zone_id FROM zones").fetchall():
+                zids.add(int(r["zone_id"]))
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+        for zid in sorted(zids):
+            res[zid] = self.get_zone_presence(zid)
+        return res
+
+    async def set_zone_presence(
+        self,
+        zone_id: int,
+        presence_mode: Optional[str] = None,
+        guest_exempt: Optional[bool] = None,
+        unoccupied_temp: Optional[float] = None,
+        clear_unoccupied_temp: bool = False,
+    ) -> Dict[str, Any]:
+        """Set per-room presence override ('follow_home', 'occupied', 'unoccupied') and guest flag."""
+        cur = self.get_zone_presence(zone_id)
+        if presence_mode is not None:
+            mode_norm = str(presence_mode).strip().lower()
+            if mode_norm not in ("follow_home", "occupied", "unoccupied"):
+                raise ValueError("presence_mode must be follow_home, occupied, or unoccupied")
+            cur["presence_mode"] = mode_norm
+        if guest_exempt is not None:
+            cur["guest_exempt"] = bool(guest_exempt)
+        if clear_unoccupied_temp:
+            cur["unoccupied_temp"] = None
+        elif unoccupied_temp is not None:
+            val = float(unoccupied_temp)
+            if not (5.0 <= val <= 25.0):
+                raise ValueError("unoccupied_temp must be between 5.0 and 25.0°C")
+            cur["unoccupied_temp"] = round(val, 1)
+
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                UPDATE zones
+                SET presence_mode = ?,
+                    presence_updated_at = ?,
+                    guest_exempt = ?,
+                    unoccupied_temp = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE zone_id = ?
+                """,
+                (
+                    cur["presence_mode"],
+                    now_iso,
+                    1 if cur["guest_exempt"] else 0,
+                    cur["unoccupied_temp"],
+                    zone_id,
+                ),
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        if self.api and getattr(self.api, "state_manager", None):
+            zinfo = self.api.state_manager.zone_cache.get(zone_id)
+            if isinstance(zinfo, dict):
+                zinfo["presence_mode"] = cur["presence_mode"]
+                zinfo["presence_updated_at"] = now_iso
+                zinfo["guest_exempt"] = cur["guest_exempt"]
+                zinfo["unoccupied_temp"] = cur["unoccupied_temp"]
+
+        scheduler = getattr(self.api, "scheduler", None) if self.api else None
+        evaluated = None
+        if scheduler and hasattr(scheduler, "evaluate_zone"):
+            evaluated = await scheduler.evaluate_zone(zone_id, force=True)
+
+        # If local scheduler isn't managing this zone, still apply immediate setback/restore cleanly
+        if evaluated is None and self.api and hasattr(self.api, "set_zone_temperature"):
+            if cur["presence_mode"] == "unoccupied":
+                sb = cur["unoccupied_temp"] if cur["unoccupied_temp"] is not None else self.get_away_status()["away_temp"]
+                await self.api.set_zone_temperature(zone_id, float(sb), heating_enabled=True)
+
+        return self.get_zone_presence(zone_id)
+
+    def resolve_zone_presence_behavior(self, zone_id: int) -> str:
+        """
+        Resolve effective scheduling mode for a zone given Home/Away, Guest Mode, and room presence:
+        returns 'home_schedule', 'away_schedule', 'away_setback', or 'unoccupied_setback'.
+        """
+        away_status = self.get_away_status()
+        is_away = bool(away_status.get("enabled") and away_status.get("is_away"))
+        guest_mode = bool(away_status.get("guest_mode", False))
+        rp = self.get_zone_presence(zone_id)
+        pmode = rp.get("presence_mode", "follow_home")
+        guest_exempt = bool(rp.get("guest_exempt", False))
+
+        if pmode == "occupied":
+            return "home_schedule"
+        if pmode == "unoccupied":
+            if guest_mode and guest_exempt:
+                return "home_schedule"
+            return "unoccupied_setback"
+
+        # follow_home
+        if not is_away:
+            return "home_schedule"
+        if guest_mode and guest_exempt:
+            return "home_schedule"
+        return "away_or_setback"
 
     async def _apply_or_restore_setback_mode(
         self,
@@ -543,20 +771,41 @@ class SkillsManager:
         if not self.api or not self.api.state_manager:
             return
         zones = self.api.state_manager.zone_cache
+        scheduler = getattr(self.api, "scheduler", None)
+        away_cfg = self.get_away_status() if label == "AwayMode" else {}
+        guest_active = bool(away_cfg.get("guest_mode", False))
 
         if enable:
             logger.info(f"[Skill:{label}] Activating setback at {setback_temp}°C across {len(zones)} zones")
             for zone_id, zinfo in zones.items():
+                if skip_zone_id is not None and zone_id == skip_zone_id:
+                    continue
+                if label == "AwayMode":
+                    pmode = zinfo.get("presence_mode", "follow_home")
+                    if pmode == "occupied" or (guest_active and zinfo.get("guest_exempt")):
+                        logger.info(f"[Skill:AwayMode] Keeping zone {zone_id} warm (presence={pmode}, guest_exempt={zinfo.get('guest_exempt')})")
+                        continue
+
                 leader_id = zinfo.get("leader_device_id")
                 cur_state = self.api.state_manager.get_current_state(leader_id) if leader_id else {}
                 saved_states[zone_id] = {
                     "target_temperature": cur_state.get("target_temperature", 20.0),
                     "target_heating_cooling_state": cur_state.get("target_heating_cooling_state", 1),
                 }
+
+                target_for_zone = setback_temp
+                if label == "AwayMode" and scheduler and hasattr(scheduler, "get_zone_away_target"):
+                    try:
+                        away_sched_temp = scheduler.get_zone_away_target(zone_id)
+                        if away_sched_temp is not None:
+                            target_for_zone = float(away_sched_temp)
+                    except Exception:
+                        pass
+
                 try:
-                    await self.api.set_zone_temperature(zone_id, setback_temp, heating_enabled=True)
+                    await self.api.set_zone_temperature(zone_id, target_for_zone, heating_enabled=True)
                 except Exception as e:
-                    logger.error(f"[Skill:{label}] Failed setting zone {zone_id} to {setback_temp}°C: {e}")
+                    logger.error(f"[Skill:{label}] Failed setting zone {zone_id} to {target_for_zone}°C: {e}")
             return
 
         logger.info(f"[Skill:{label}] Deactivating setback (restoring schedules / previous targets)")
@@ -725,23 +974,47 @@ class SkillsManager:
         conn = self._get_connection()
         try:
             cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT zone_id, heating_rate_c_per_hour, sample_count,
-                       last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
-                FROM zone_thermal_profiles
-                WHERE zone_id = ?
-                """,
-                (zone_id,),
-            )
+            try:
+                cur.execute(
+                    """
+                    SELECT zone_id, heating_rate_c_per_hour, sample_count,
+                           last_learned_rate, cooling_rate_c_per_hour, cooling_sample_count,
+                           max_preheat_minutes, adaptive_enabled, updated_at
+                    FROM zone_thermal_profiles
+                    WHERE zone_id = ?
+                    """,
+                    (zone_id,),
+                )
+            except sqlite3.OperationalError:
+                cur.execute(
+                    """
+                    SELECT zone_id, heating_rate_c_per_hour, sample_count,
+                           last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
+                    FROM zone_thermal_profiles
+                    WHERE zone_id = ?
+                    """,
+                    (zone_id,),
+                )
             row = cur.fetchone()
             if row:
                 rate = float(row["heating_rate_c_per_hour"] or 1.5)
+                cool_rate = (
+                    float(row["cooling_rate_c_per_hour"])
+                    if "cooling_rate_c_per_hour" in row.keys() and row["cooling_rate_c_per_hour"] is not None
+                    else 0.5
+                )
+                cool_samples = (
+                    int(row["cooling_sample_count"] or 0)
+                    if "cooling_sample_count" in row.keys()
+                    else 0
+                )
                 return {
                     "zone_id": int(row["zone_id"]),
                     "heating_rate_c_per_hour": round(rate, 2),
                     "sample_count": int(row["sample_count"] or 0),
                     "last_learned_rate": round(float(row["last_learned_rate"]), 2) if row["last_learned_rate"] is not None else None,
+                    "cooling_rate_c_per_hour": round(cool_rate, 2),
+                    "cooling_sample_count": cool_samples,
                     "max_preheat_minutes": int(row["max_preheat_minutes"] or default_max),
                     "adaptive_enabled": bool(row["adaptive_enabled"]),
                     "minutes_per_degree": round(60.0 / max(0.2, rate), 1),
@@ -757,6 +1030,8 @@ class SkillsManager:
             "heating_rate_c_per_hour": 1.5,
             "sample_count": 0,
             "last_learned_rate": None,
+            "cooling_rate_c_per_hour": 0.5,
+            "cooling_sample_count": 0,
             "max_preheat_minutes": default_max,
             "adaptive_enabled": True,
             "minutes_per_degree": 40.0,
@@ -988,6 +1263,7 @@ class SkillsManager:
             return None
 
         if int(cur_heating) == 1:
+            self._finalize_cooling_session(zone_id)
             if track_valve_activity:
                 self.record_valve_activity(zone_id, timestamp=ts)
             if zone_id not in self.thermal_sessions:
@@ -1034,9 +1310,87 @@ class SkillsManager:
                 ):
                     return self._finalize_thermal_session(zone_id)
         else:
+            self._track_cooling_sample(zone_id, cur_temp_f, ts)
             if zone_id in self.thermal_sessions:
                 return self._finalize_thermal_session(zone_id)
 
+        return None
+
+    def _record_cooling_rate(self, zone_id: int, measured_rate: float) -> Dict[str, Any]:
+        """Apply EMA to update a zone's passive cooling rate (°C/h)."""
+        clamped = round(max(0.05, min(3.0, float(measured_rate))), 2)
+        profile = self.get_zone_thermal_profile(zone_id)
+        old_rate = float(profile.get("cooling_rate_c_per_hour", 0.5))
+        old_count = int(profile.get("cooling_sample_count", 0))
+        if old_count == 0:
+            new_rate = clamped
+        else:
+            alpha = 0.35 if old_count < 3 else 0.2
+            new_rate = round(max(0.05, min(3.0, (1.0 - alpha) * old_rate + alpha * clamped)), 2)
+        new_count = old_count + 1
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_thermal_profiles (
+                    zone_id, cooling_rate_c_per_hour, cooling_sample_count,
+                    max_preheat_minutes, adaptive_enabled, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    cooling_rate_c_per_hour = excluded.cooling_rate_c_per_hour,
+                    cooling_sample_count = excluded.cooling_sample_count,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    zone_id,
+                    new_rate,
+                    new_count,
+                    profile["max_preheat_minutes"],
+                    1 if profile["adaptive_enabled"] else 0,
+                ),
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+        return self.get_zone_thermal_profile(zone_id)
+
+    def _track_cooling_sample(self, zone_id: int, cur_temp_f: float, ts: float):
+        cs = self.cooling_sessions.get(zone_id)
+        if cs is None:
+            self.cooling_sessions[zone_id] = {
+                "start_time": ts,
+                "start_temp": cur_temp_f,
+                "low_temp": cur_temp_f,
+                "low_time": ts,
+            }
+            return
+        if ts - cs["low_time"] > 7200:
+            self.cooling_sessions[zone_id] = {
+                "start_time": ts,
+                "start_temp": cur_temp_f,
+                "low_temp": cur_temp_f,
+                "low_time": ts,
+            }
+            return
+        if cur_temp_f < cs["low_temp"]:
+            cs["low_temp"] = cur_temp_f
+            cs["low_time"] = ts
+        elif cur_temp_f > cs["start_temp"] + 0.3:
+            self._finalize_cooling_session(zone_id)
+
+    def _finalize_cooling_session(self, zone_id: int) -> Optional[float]:
+        cs = self.cooling_sessions.pop(zone_id, None)
+        if not cs:
+            return None
+        drop_c = cs["start_temp"] - cs["low_temp"]
+        dt_hours = (cs["low_time"] - cs["start_time"]) / 3600.0
+        if drop_c >= 0.3 and 0.25 <= dt_hours <= 10.0:
+            rate = drop_c / dt_hours
+            self._record_cooling_rate(zone_id, rate)
+            return round(rate, 2)
         return None
 
     def learn_from_history(
@@ -1244,6 +1598,64 @@ class SkillsManager:
             )
             return next_block_temp
 
+        return None
+
+    def check_optimal_stop(
+        self,
+        zone_id: int,
+        current_temp: float,
+        current_target: float,
+        next_block_temp: float,
+        minutes_until_block: int,
+    ) -> Optional[float]:
+        """
+        Optimal Stop (Coast-in): switch early to a lower upcoming block target when the
+        room's thermal mass keeps temperature within comfort tolerance until transition.
+        Returns the coasting target temperature or None.
+        """
+        if not self.is_skill_enabled(SKILL_EARLY_START, zone_id=zone_id):
+            self.optimal_stop_active.pop(zone_id, None)
+            return None
+
+        skill = self.get_skill(SKILL_EARLY_START)
+        cfg = skill["config"] if skill else {}
+        if not bool(cfg.get("optimal_stop_enabled", True)):
+            self.optimal_stop_active.pop(zone_id, None)
+            return None
+
+        max_lead = int(cfg.get("optimal_stop_max_lead_minutes", 45))
+        min_drop = float(cfg.get("optimal_stop_min_drop_c", 0.5))
+        comfort_drop = float(cfg.get("optimal_stop_comfort_drop_c", 0.2))
+
+        if (current_target - next_block_temp) < min_drop:
+            self.optimal_stop_active.pop(zone_id, None)
+            return None
+        if not (0 < minutes_until_block <= max_lead):
+            self.optimal_stop_active.pop(zone_id, None)
+            return None
+        if current_temp < (current_target - 0.1):
+            self.optimal_stop_active.pop(zone_id, None)
+            return None
+
+        profile = self.get_zone_thermal_profile(zone_id)
+        cooling_rate = max(0.05, float(profile.get("cooling_rate_c_per_hour", 0.5)))
+        estimated_drop = (cooling_rate * float(minutes_until_block)) / 60.0
+        projected_temp = current_temp - estimated_drop
+
+        if projected_temp >= (current_target - comfort_drop):
+            self.optimal_stop_active[zone_id] = {
+                "coasting_to": float(next_block_temp),
+                "minutes_saved": int(minutes_until_block),
+                "projected_end_temp": round(projected_temp, 2),
+                "cooling_rate_c_per_hour": round(cooling_rate, 2),
+            }
+            logger.info(
+                f"[Skill:OptimalStop] Coasting zone {zone_id} to {next_block_temp}°C "
+                f"({minutes_until_block}m before block change, est. end {projected_temp:.1f}°C)"
+            )
+            return float(next_block_temp)
+
+        self.optimal_stop_active.pop(zone_id, None)
         return None
 
     # -------------------------------------------------------------------------
@@ -1692,6 +2104,329 @@ class SkillsManager:
             "low_batteries": low_batteries,
             "heating_dynamics": dynamics,
             "total_issues": len(anomalies),
+        }
+
+    # -------------------------------------------------------------------------
+    # Actionable Insights + Health Score (0-100) + Escalation + 4h Staleness Guard
+    # -------------------------------------------------------------------------
+
+    _SEVERITY_WEIGHTS = {"critical": 25, "high": 15, "medium": 8, "low": 3}
+    _SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+    def get_insights(self, now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+        """
+        Aggregate deduplicated actionable insights across all zones/devices, track duration
+        & severity escalation in SQLite, enforce the 4-hour staleness guard, and compute
+        a 0-100 Home Health Score.
+        """
+        now_dt = now or datetime.datetime.now()
+        now_iso = now_dt.isoformat(timespec="seconds")
+        now_ts = now_dt.timestamp()
+        candidates: Dict[str, Dict[str, Any]] = {}
+
+        def _add(key: str, zone_id: Optional[int], zone_name: Optional[str], itype: str, severity: str, title: str, summary: str):
+            existing = candidates.get(key)
+            if existing and self._SEVERITY_RANK.get(existing["base_severity"], 0) >= self._SEVERITY_RANK.get(severity, 0):
+                return
+            candidates[key] = {
+                "insight_key": key,
+                "zone_id": zone_id,
+                "zone_name": zone_name,
+                "insight_type": itype,
+                "base_severity": severity,
+                "title": title,
+                "summary": summary,
+            }
+
+        state_mgr = getattr(self.api, "state_manager", None) if self.api else None
+        zones_cache = getattr(state_mgr, "zone_cache", {}) if state_mgr else {}
+        offline_map = getattr(self.api, "offline_devices", {}) if self.api else {}
+
+        # 1. Care & Protect anomalies (stalled heating, batteries, overshoot, short-cycling)
+        diag = self.get_diagnostics()
+        for a in diag.get("anomalies", []):
+            zid = a.get("zone_id")
+            zname = a.get("zone_name") or (f"Zone {zid}" if zid else "Home")
+            if a.get("device_id"):
+                lvl = a.get("battery_level")
+                sev = "critical" if (lvl is not None and lvl <= 5) else "high"
+                _add(
+                    f"battery_low:{a['device_id']}",
+                    zid,
+                    zname,
+                    "battery_low",
+                    sev,
+                    f"Low battery: {a.get('name') or zname}",
+                    a.get("issue", "Battery replacement recommended."),
+                )
+            elif a.get("running_minutes") is not None:
+                _add(
+                    f"stalled_heating:{zid}",
+                    zid,
+                    zname,
+                    "stalled_heating",
+                    "high",
+                    f"Stalled heating: {zname}",
+                    a.get("issue", "Heating active without temperature rise."),
+                )
+            elif a.get("overshoot_events") is not None:
+                _add(
+                    f"overshoot:{zid}",
+                    zid,
+                    zname,
+                    "overshoot",
+                    "medium",
+                    f"Temperature overshoot: {zname}",
+                    a.get("issue", "Frequent overshoot detected."),
+                )
+            elif a.get("short_cycles") is not None:
+                _add(
+                    f"short_cycling:{zid}",
+                    zid,
+                    zname,
+                    "short_cycling",
+                    "medium",
+                    f"Short-cycling: {zname}",
+                    a.get("issue", "Frequent short cycles detected."),
+                )
+
+        # 2. 4-hour Staleness Guard (offline devices or stale readings > 4h)
+        if state_mgr and hasattr(state_mgr, "get_all_devices"):
+            for dev in state_mgr.get_all_devices():
+                dev_id = dev.get("device_id")
+                zid = dev.get("zone_id")
+                zname = dev.get("zone_name") or dev.get("name") or f"Device {dev_id}"
+                stale_hours = None
+                if isinstance(offline_map, dict) and dev_id in offline_map:
+                    stale_hours = max(0.0, (time.time() - float(offline_map[dev_id])) / 3600.0)
+                else:
+                    cur_s = state_mgr.get_current_state(dev_id) if hasattr(state_mgr, "get_current_state") else {}
+                    last_upd = cur_s.get("last_update") if isinstance(cur_s, dict) else None
+                    if last_upd is not None:
+                        age_h = (time.time() - float(last_upd)) / 3600.0
+                        if age_h >= 4.0:
+                            stale_hours = age_h
+                    elif dev.get("last_seen"):
+                        parsed = self._parse_iso_dt(dev.get("last_seen"))
+                        if parsed is not None:
+                            age_h = (now_dt - parsed).total_seconds() / 3600.0
+                            if age_h >= 4.0:
+                                stale_hours = age_h
+
+                if stale_hours is not None:
+                    _add(
+                        f"device_stale:{dev_id}",
+                        zid,
+                        zname,
+                        "device_stale",
+                        "high",
+                        f"Offline / stale sensor: {dev.get('name') or zname}",
+                        f"No fresh update for {stale_hours:.1f}h (4h staleness guard).",
+                    )
+
+        # 3. Air Comfort & Mold Risk (deduplicated per zone: mold + ventilation merged)
+        air_map = self.get_all_air_comfort()
+        for zid, ac in air_map.items():
+            mr = ac.get("mold_risk")
+            if mr in ("high", "moderate"):
+                sev = "high" if mr == "high" else "medium"
+                zname = ac.get("zone_name") or f"Zone {zid}"
+                _add(
+                    f"mold_risk:{zid}",
+                    zid,
+                    zname,
+                    "mold_risk",
+                    sev,
+                    f"Humidity & mold risk: {zname}",
+                    f"Humidity {ac.get('humidity')}%, dew point {ac.get('dew_point')}°C — {ac.get('recommendation_label', mr)}",
+                )
+
+        # 4. Hydraulic Balance (slow flow rooms)
+        try:
+            bal = self.get_hydraulic_balance_report()
+            for zentry in bal.get("zones", []):
+                if zentry.get("status") == "slow":
+                    zid = zentry.get("zone_id")
+                    zname = zentry.get("zone_name") or f"Zone {zid}"
+                    _add(
+                        f"hydraulic_slow:{zid}",
+                        zid,
+                        zname,
+                        "hydraulic_slow",
+                        "low",
+                        f"Slow heating balance: {zname}",
+                        f"Heats at {zentry.get('heating_rate_c_per_hour')}°C/h vs house median {bal.get('median_rate_c_per_hour')}°C/h.",
+                    )
+        except Exception:
+            pass
+
+        # 5. Open Window stuck open (> 45 min)
+        for zid, ow in self.get_open_window_status().items():
+            opened_at = ow.get("opened_at")
+            if opened_at and (time.time() - float(opened_at)) >= 2700:
+                mins = int((time.time() - float(opened_at)) // 60)
+                zname = ow.get("zone_name") or f"Zone {zid}"
+                _add(
+                    f"open_window_long:{zid}",
+                    zid,
+                    zname,
+                    "open_window_long",
+                    "medium",
+                    f"Window open > 45m: {zname}",
+                    f"Window open detection active for {mins} minutes.",
+                )
+
+        # 6. Away mode active heating without guest exemption
+        away_st = self.get_away_status()
+        if away_st.get("enabled") and away_st.get("is_away") and zones_cache:
+            guest_on = bool(away_st.get("guest_mode", False))
+            for zid, zinfo in zones_cache.items():
+                if zinfo.get("presence_mode") == "occupied" or (guest_on and zinfo.get("guest_exempt")):
+                    continue
+                lid = zinfo.get("leader_device_id")
+                cur_s = state_mgr.get_current_state(lid) if (lid and state_mgr) else {}
+                tgt = cur_s.get("target_temperature") if isinstance(cur_s, dict) else None
+                cur_h = cur_s.get("current_heating_cooling_state") if isinstance(cur_s, dict) else 0
+                if cur_h == 1 and tgt is not None and float(tgt) > float(away_st["away_temp"]) + 1.0:
+                    zname = zinfo.get("name", f"Zone {zid}")
+                    _add(
+                        f"away_heating:{zid}",
+                        zid,
+                        zname,
+                        "away_heating",
+                        "medium",
+                        f"Heating while Away: {zname}",
+                        f"Target is {tgt:.1f}°C (above Away target {away_st['away_temp']:.1f}°C).",
+                    )
+
+        # Persist & apply auto-escalation rules
+        resolved_keys: List[str] = []
+        enriched: List[Dict[str, Any]] = []
+        conn = self._get_connection()
+        try:
+            existing_rows = {
+                r["insight_key"]: dict(r)
+                for r in conn.execute("SELECT * FROM insight_history").fetchall()
+            }
+            for key, item in candidates.items():
+                prev = existing_rows.get(key)
+                if prev and not prev.get("resolved_at"):
+                    first_iso = prev["first_seen_at"] or now_iso
+                else:
+                    first_iso = now_iso
+
+                try:
+                    first_dt = datetime.datetime.fromisoformat(str(first_iso).replace(" ", "T")[:19])
+                    persisting_hours = max(0.0, (now_dt - first_dt).total_seconds() / 3600.0)
+                except ValueError:
+                    persisting_hours = 0.0
+                persisting_days = persisting_hours / 24.0
+
+                sev = item["base_severity"]
+                itype = item["insight_type"]
+                if itype == "mold_risk":
+                    if persisting_days >= 7.0:
+                        sev = "critical"
+                    elif persisting_days >= 3.0 and self._SEVERITY_RANK.get(sev, 0) < 3:
+                        sev = "high"
+                elif itype == "battery_low" and persisting_days >= 14.0:
+                    sev = "critical"
+                elif itype == "device_stale" and persisting_days >= 2.0:
+                    sev = "critical"
+                elif itype == "stalled_heating" and persisting_days >= 1.0:
+                    sev = "critical"
+                elif itype in ("overshoot", "short_cycling") and persisting_days >= 7.0:
+                    sev = "high"
+
+                conn.execute(
+                    """
+                    INSERT INTO insight_history (
+                        insight_key, zone_id, insight_type, first_seen_at, last_seen_at,
+                        resolved_at, base_severity, current_severity, title, summary
+                    )
+                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                    ON CONFLICT(insight_key) DO UPDATE SET
+                        first_seen_at = CASE WHEN insight_history.resolved_at IS NOT NULL THEN excluded.first_seen_at ELSE insight_history.first_seen_at END,
+                        last_seen_at = excluded.last_seen_at,
+                        resolved_at = NULL,
+                        base_severity = excluded.base_severity,
+                        current_severity = excluded.current_severity,
+                        title = excluded.title,
+                        summary = excluded.summary
+                    """,
+                    (
+                        key,
+                        item["zone_id"],
+                        itype,
+                        first_iso,
+                        now_iso,
+                        item["base_severity"],
+                        sev,
+                        item["title"],
+                        item["summary"],
+                    ),
+                )
+                enriched.append({
+                    **item,
+                    "severity": sev,
+                    "escalated": sev != item["base_severity"],
+                    "first_seen_at": first_iso,
+                    "persisting_hours": round(persisting_hours, 1),
+                    "persisting_days": int(persisting_days),
+                })
+
+            for old_key, prev in existing_rows.items():
+                if old_key not in candidates and not prev.get("resolved_at"):
+                    resolved_keys.append(old_key)
+                    conn.execute(
+                        "UPDATE insight_history SET resolved_at = ? WHERE insight_key = ?",
+                        (now_iso, old_key),
+                    )
+            conn.commit()
+
+            cutoff_7d = (now_dt - datetime.timedelta(days=7)).isoformat(timespec="seconds")
+            opened_7d = conn.execute(
+                "SELECT COUNT(*) FROM insight_history WHERE first_seen_at >= ?", (cutoff_7d,)
+            ).fetchone()[0]
+            resolved_7d = conn.execute(
+                "SELECT COUNT(*) FROM insight_history WHERE resolved_at IS NOT NULL AND resolved_at >= ?",
+                (cutoff_7d,),
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            opened_7d = len(candidates)
+            resolved_7d = 0
+        finally:
+            conn.close()
+
+        enriched.sort(key=lambda x: (-self._SEVERITY_RANK.get(x["severity"], 0), -(x["persisting_hours"])))
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        deduction = 0
+        for ins in enriched:
+            s = ins["severity"]
+            counts[s] = counts.get(s, 0) + 1
+            deduction += self._SEVERITY_WEIGHTS.get(s, 0)
+        health_score = max(0, min(100, 100 - deduction))
+        top_severity = enriched[0]["severity"] if enriched else "none"
+        summary = (
+            " · ".join(i["title"] for i in enriched[:3])
+            if enriched
+            else "All zones and devices healthy"
+        )
+
+        return {
+            "health_score": health_score,
+            "status": "ok" if not enriched else top_severity,
+            "top_severity": top_severity,
+            "total_active": len(enriched),
+            "counts": counts,
+            "summary": summary,
+            "insights": enriched,
+            "weekly_digest": {
+                "opened_7d": int(opened_7d),
+                "resolved_7d": int(resolved_7d),
+                "recently_resolved": len(resolved_keys),
+            },
+            "generated_at": now_iso,
         }
 
     # -------------------------------------------------------------------------
@@ -2536,6 +3271,8 @@ class SkillsManager:
             "apply_offset_to_cloud": False,
             "local_temp_offset": None,
             "last_offset_applied_at": None,
+            "valve_control_mode": "offset",
+            "valve_target_c": None,
         }
 
     def get_zone_external_config(self, zone_id: int) -> Dict[str, Any]:
@@ -2547,6 +3284,7 @@ class SkillsManager:
             ).fetchone()
             if not row:
                 return self._default_ext_config(zone_id)
+            keys = row.keys()
             return {
                 "zone_id": int(row["zone_id"]),
                 "ext_window_enabled": bool(row["ext_window_enabled"]),
@@ -2561,6 +3299,8 @@ class SkillsManager:
                 "apply_offset_to_cloud": bool(row["apply_offset_to_cloud"]),
                 "local_temp_offset": float(row["local_temp_offset"]) if row["local_temp_offset"] is not None else None,
                 "last_offset_applied_at": row["last_offset_applied_at"],
+                "valve_control_mode": (row["valve_control_mode"] or "offset") if "valve_control_mode" in keys else "offset",
+                "valve_target_c": float(row["valve_target_c"]) if ("valve_target_c" in keys and row["valve_target_c"] is not None) else None,
             }
         finally:
             conn.close()
@@ -2590,6 +3330,7 @@ class SkillsManager:
         temp_threshold_c: Optional[float] = None,
         temp_cooldown_m: Optional[int] = None,
         apply_offset_to_cloud: Optional[bool] = None,
+        valve_control_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Update opt-in external window contact and external temp sensor options."""
         cur_cfg = self.get_zone_external_config(zone_id)
@@ -2613,6 +3354,11 @@ class SkillsManager:
             cur_cfg["temp_cooldown_m"] = max(0, min(1440, int(temp_cooldown_m)))
         if apply_offset_to_cloud is not None:
             cur_cfg["apply_offset_to_cloud"] = bool(apply_offset_to_cloud)
+        if valve_control_mode is not None:
+            vmode = str(valve_control_mode).strip().lower()
+            if vmode not in ("offset", "valve_target"):
+                raise ValueError("valve_control_mode must be 'offset' or 'valve_target'")
+            cur_cfg["valve_control_mode"] = vmode
 
         conn = self._get_connection()
         try:
@@ -2622,9 +3368,9 @@ class SkillsManager:
                     zone_id, ext_window_enabled, ext_window_sensor,
                     window_open_delay_s, window_close_delay_s, window_max_timeout_m,
                     ext_temp_enabled, ext_temp_sensor, temp_threshold_c,
-                    temp_cooldown_m, apply_offset_to_cloud, updated_at
+                    temp_cooldown_m, apply_offset_to_cloud, valve_control_mode, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(zone_id) DO UPDATE SET
                     ext_window_enabled = excluded.ext_window_enabled,
                     ext_window_sensor = excluded.ext_window_sensor,
@@ -2636,6 +3382,7 @@ class SkillsManager:
                     temp_threshold_c = excluded.temp_threshold_c,
                     temp_cooldown_m = excluded.temp_cooldown_m,
                     apply_offset_to_cloud = excluded.apply_offset_to_cloud,
+                    valve_control_mode = excluded.valve_control_mode,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -2650,6 +3397,7 @@ class SkillsManager:
                     cur_cfg["temp_threshold_c"],
                     cur_cfg["temp_cooldown_m"],
                     1 if cur_cfg["apply_offset_to_cloud"] else 0,
+                    cur_cfg["valve_control_mode"],
                 ),
             )
             conn.commit()
@@ -2751,6 +3499,85 @@ class SkillsManager:
             return {"handled": False, "reason": "trv_temp_unavailable", "zone_id": zone_id}
 
         raw_diff = float(external_temp) - float(trv_temp)
+
+        # Smart Valve Target mode: compensate locally over HomeKit beyond +-10C TRV offset limits
+        if cfg.get("valve_control_mode") == "valve_target":
+            scheduler = getattr(self.api, "scheduler", None) if self.api else None
+            desired_target = None
+            if scheduler and hasattr(scheduler, "get_manual_override"):
+                ov = scheduler.get_manual_override(zone_id)
+                if ov and ov.get("active"):
+                    desired_target = ov.get("target_temperature")
+            if desired_target is None and scheduler and hasattr(scheduler, "get_active_block"):
+                blk = scheduler.get_active_block(zone_id)
+                if blk:
+                    desired_target = blk.get("target_temperature")
+            if desired_target is None:
+                desired_target = cur_state.get("target_temperature")
+            if desired_target is None:
+                return {"handled": False, "reason": "desired_target_unavailable", "zone_id": zone_id}
+
+            desired_f = float(desired_target)
+            ext_f = float(external_temp)
+            gap = desired_f - ext_f  # positive = room colder than desired
+            prev_valve = cfg.get("valve_target_c")
+
+            if abs(gap) < 0.3 and prev_valve is not None:
+                return {
+                    "handled": False,
+                    "reason": "within_hysteresis",
+                    "zone_id": zone_id,
+                    "desired_target": desired_f,
+                    "external_temp": ext_f,
+                    "valve_target": prev_valve,
+                }
+
+            if gap >= 0.3:
+                valve_target = min(30.0, max(5.0, round((float(trv_temp) + gap) * 2.0) / 2.0))
+            else:
+                valve_target = min(30.0, max(5.0, round(desired_f * 2.0) / 2.0))
+
+            if prev_valve is not None and abs(valve_target - float(prev_valve)) < cfg["temp_threshold_c"]:
+                return {
+                    "handled": False,
+                    "reason": "below_threshold",
+                    "zone_id": zone_id,
+                    "valve_target": prev_valve,
+                }
+
+            self._ext_temp_cooldown[zone_id] = ts
+            now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+            conn = self._get_connection()
+            try:
+                conn.execute(
+                    """
+                    UPDATE zone_external_sensors
+                    SET valve_target_c = ?, local_temp_offset = ?, last_offset_applied_at = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE zone_id = ?
+                    """,
+                    (valve_target, round(raw_diff, 1), now_iso, zone_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            local_written = False
+            if self.api and hasattr(self.api, "set_zone_temperature"):
+                local_written = bool(await self.api.set_zone_temperature(zone_id, valve_target, heating_enabled=True))
+
+            return {
+                "handled": True,
+                "mode": "valve_target",
+                "zone_id": zone_id,
+                "external_temp": ext_f,
+                "trv_temp": float(trv_temp),
+                "desired_target": desired_f,
+                "valve_target": valve_target,
+                "local_written": local_written,
+                "cloud_written": False,
+                "sensor": sensor_name or cfg["ext_temp_sensor"],
+            }
+
         prev_offset = cfg["local_temp_offset"] or 0.0
         if cfg["apply_offset_to_cloud"]:
             new_offset = round(max(-10.0, min(10.0, prev_offset + raw_diff)), 1)

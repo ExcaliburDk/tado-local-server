@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.3.2</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.4.0</span>
             </div>
         </footer>
     </div>
@@ -1377,6 +1377,49 @@
                     const cfg = mockState.skills.air_comfort.config;
                     return jsonResp({ weather_source: cfg.weather_source || 'manual', latitude: cfg.latitude || null, longitude: cfg.longitude || null, outdoor_temp: cfg.outdoor_temp ?? 2.0, outdoor_humidity: cfg.outdoor_humidity ?? 82, outdoor_ah_g_m3: 4.55, wall_insulation_factor: cfg.wall_insulation_factor || 0.70, ventilation_ah_threshold: cfg.ventilation_ah_threshold || 1.0 });
                 }
+                if (p === '/api/insights') {
+                    return jsonResp({
+                        health_score: 85,
+                        status: 'high',
+                        top_severity: 'high',
+                        total_active: 1,
+                        counts: { critical: 0, high: 1, medium: 0, low: 0 },
+                        summary: 'Humidity & mold risk: Bathroom',
+                        insights: [{
+                            insight_key: 'mold_risk:6',
+                            zone_id: 6,
+                            zone_name: 'Bathroom',
+                            insight_type: 'mold_risk',
+                            severity: 'high',
+                            escalated: false,
+                            title: 'Humidity & mold risk: Bathroom',
+                            summary: 'Humidity 74%, dew point 16.5°C — Vent recommended',
+                            persisting_hours: 4.0,
+                            persisting_days: 0
+                        }],
+                        weekly_digest: { opened_7d: 1, resolved_7d: 2, recently_resolved: 0 }
+                    });
+                }
+                if (p === '/api/skills/guest') {
+                    if (method === 'POST') mockState.away.guest_mode = !!body.enabled;
+                    return jsonResp({ enabled: !!mockState.away.guest_mode, guest_zone_ids: mockState.zones.filter(z => z.guest_exempt).map(z => z.zone_id) });
+                }
+                if ((m = p.match(/^\/zones\/(\d+)\/presence$/)) && method === 'POST') {
+                    const z = mockState.zones.find(x => x.zone_id === Number(m[1]));
+                    if (z) {
+                        if (body.presence_mode) z.presence_mode = body.presence_mode;
+                        if (typeof body.guest_exempt === 'boolean') z.guest_exempt = body.guest_exempt;
+                    }
+                    return jsonResp(z || { ok: true });
+                }
+                if ((m = p.match(/^\/zones\/(\d+)\/schedule\/away\/toggle$/)) && method === 'POST') {
+                    const z = mockState.zones.find(x => x.zone_id === Number(m[1]));
+                    if (z) z.away_schedule_enabled = !!body.enabled;
+                    return jsonResp({ ok: true });
+                }
+                if (p === '/api/backup') {
+                    return jsonResp({ backup_version: 1, exported_at: new Date().toISOString(), server_version: '2.4.0', zones: mockState.zones, schedules: [], schedule_profiles: mockState.profiles, skills: mockState.skills });
+                }
                 return jsonResp({ ok: true });
             };
         }
@@ -1448,6 +1491,7 @@
         let statusData = null;
         let currentAwayStatus = null;
         let currentHolidayStatus = null;
+        let latestInsights = null;
         let cloudBudgetData = null;
         let expandedZoneId = null;
         let activeFilter = 'all';
@@ -1467,6 +1511,8 @@
         // mode: 'everyday' | 'weekday_weekend' | 'per_day'
         let schedEditor = {
             mode: 'weekday_weekend',
+            scheduleType: 'home',
+            awayEnabled: false,
             selectedDay: 0, // 0..6 when mode === 'per_day'
             weekdayWeekendTab: 'weekday', // 'weekday' | 'weekend'
             everydayBlocks: [{ start_time: '07:00', target_temperature: 21.0 }, { start_time: '22:00', target_temperature: 18.0 }],
@@ -1554,8 +1600,14 @@
                 if (data.holiday_mode) {
                     currentHolidayStatus = data.holiday_mode;
                 }
-                if (data.away_mode || data.holiday_mode) {
-                    currentAwayStatus = data.away_mode || currentAwayStatus;
+                if (data.insights) {
+                    latestInsights = data.insights;
+                }
+                if (data.away_mode || data.holiday_mode || data.guest_mode) {
+                    currentAwayStatus = data.away_mode || currentAwayStatus || {};
+                    if (data.guest_mode && typeof data.guest_mode.enabled === 'boolean') {
+                        currentAwayStatus.guest_mode = data.guest_mode.enabled;
+                    }
                     updateAwayButton(currentAwayStatus);
                 }
 
@@ -1628,6 +1680,15 @@
             const parts = [];
             if (zones.length > 0) {
                 parts.push(`${localCnt} Local · ${tadoCnt} Tado`);
+            }
+            if (latestInsights && typeof latestInsights.health_score === 'number') {
+                const hs = latestInsights.health_score;
+                parts.push(`${hs >= 90 ? '💚' : (hs >= 70 ? '🟡' : '🚨')} Health ${hs}/100`);
+            } else if (statusData && typeof statusData.health_score === 'number') {
+                parts.push(`Health ${statusData.health_score}/100`);
+            }
+            if (currentAwayStatus && currentAwayStatus.guest_mode) {
+                parts.push('🛏️ Guest Mode');
             }
             if (statusData && statusData.cloud_api) {
                 const c = statusData.cloud_api;
@@ -1750,6 +1811,10 @@
                     hintHtml = `<div class="room-hint alert">🪟 Window open · Heating paused${mins}</div>`;
                 } else if (zone.valve_exercise_active) {
                     hintHtml = `<div class="room-hint" style="color:var(--m3-local);font-weight:600;">🚿 Valve flush active</div>`;
+                } else if (zone.optimal_stop) {
+                    hintHtml = `<div class="room-hint" style="color:var(--m3-local);font-weight:600;">🌊 Coasting to ${Number(zone.optimal_stop.coasting_to).toFixed(1)}° (${zone.optimal_stop.minutes_saved}m early)</div>`;
+                } else if (zone.presence_mode === 'unoccupied') {
+                    hintHtml = `<div class="room-hint">💤 Unoccupied setback</div>`;
                 } else if (mode === 0) {
                     hintHtml = `<div class="room-hint">Off</div>`;
                 } else if (ov && ov.active) {
@@ -2014,6 +2079,7 @@
             const params = new URLSearchParams();
             params.append('temperature', target);
             params.append('heating_mode', (z.zone_type === 'AIR_CONDITIONING' && (z.state || {}).mode === 2) ? '2' : '1');
+            params.append('skip_redundant', 'true');
             if (opts.untilNextBlock) params.append('until_next_block', 'true');
             else if (opts.durationMinutes) params.append('duration_minutes', String(opts.durationMinutes));
             try {
@@ -2192,8 +2258,11 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.3.2', 'Menu & System Controls', () => openMenuSheet());
+            const verStr = (statusData && statusData.version) ? statusData.version : '2.4.0';
+            openSheet('menu', `Tado Local v${verStr}`, 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
+            const hs = latestInsights && typeof latestInsights.health_score === 'number' ? latestInsights.health_score : (statusData && typeof statusData.health_score === 'number' ? statusData.health_score : 100);
+            const activeIns = latestInsights ? (latestInsights.total_active || 0) : (statusData ? (statusData.active_insights || 0) : 0);
             body.innerHTML = `
                 ${isDemoMode ? `
                 <div class="sheet-section" style="border-color:var(--m3-primary);">
@@ -2201,6 +2270,9 @@
                     <button class="m3-btn-tonal" onclick="exitDemoMode()">🔌 Exit Test Mode (Return to Bridge Setup)</button>
                 </div>` : ''}
                 <div class="sheet-section">
+                    <button class="m3-btn-tonal" style="justify-content:space-between;padding:12px 16px;" onclick="openInsightsSheet()">
+                        <span>🩺 Home Health &amp; Insights (${hs}/100${activeIns ? ` · ${activeIns} active` : ''})</span><span>→</span>
+                    </button>
                     <button class="m3-btn-tonal" style="justify-content:space-between;padding:12px 16px;" onclick="openGuidesSheet()">
                         <span>🧭 Built-in Guides (Schedules, Migration, Preheat)</span><span>→</span>
                     </button>
@@ -2211,7 +2283,7 @@
                         <span>⚖️ Radiator Balance &amp; Flow Analysis</span><span>→</span>
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openSkillsSheet()">
-                        <span>⚡ Skills &amp; Diagnostics (Early Start, Air Comfort, Flush)</span><span>→</span>
+                        <span>⚡ Skills &amp; Diagnostics (Early Start, Optimal Stop, Air Comfort)</span><span>→</span>
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openHolidaySheet()">
                         <span>✈️ Holiday Mode (Setback &amp; Auto-Return)</span><span>→</span>
@@ -2222,11 +2294,35 @@
                 </div>
 
                 <div class="sheet-section">
+                    <div class="sheet-row">
+                        <div>
+                            <div style="font-weight:700;">🛏️ Guest Mode</div>
+                            <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Keep rooms marked Guest Exempt on Home schedule even when house is Away.</div>
+                        </div>
+                        <label class="m3-switch">
+                            <input type="checkbox" ${currentAwayStatus && currentAwayStatus.guest_mode ? 'checked' : ''} onchange="toggleGuestMode(this.checked)">
+                            <span class="m3-switch-track"></span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="sheet-section">
                     <div style="font-size:12px; font-weight:700; color:var(--m3-on-surface-variant); text-transform:uppercase;">Whole-House Quick Actions</div>
                     <div style="display:flex; flex-wrap:wrap; gap:8px;">
                         <button class="m3-btn-tonal" onclick="boostAllHeating(30); closeSheet();">🚀 Boost All 30m (25°)</button>
                         <button class="m3-btn-outlined" onclick="cancelAllZoneOverrides(); closeSheet();">↺ Resume All Schedules</button>
                     </div>
+                </div>
+
+                <div class="sheet-section">
+                    <div style="font-size:12px; font-weight:700; color:var(--m3-on-surface-variant); text-transform:uppercase;">Backup, Export &amp; Telemetry</div>
+                    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                        <button class="m3-btn-tonal" onclick="downloadBackupJson()">💾 Download Backup (.json)</button>
+                        <button class="m3-btn-outlined" onclick="triggerRestoreBackup()">📥 Restore Backup</button>
+                        <a class="m3-btn-outlined" href="/api/export/history?format=csv&hours=168" download style="text-decoration:none;">📊 Export 7d CSV</a>
+                        <a class="m3-btn-outlined" href="/metrics" target="_blank" style="text-decoration:none;">📈 Prometheus /metrics</a>
+                    </div>
+                    <input type="file" id="restore-backup-input" accept=".json,application/json" style="display:none;" onchange="handleRestoreFileSelected(event)">
                 </div>
 
                 <div class="sheet-section">
@@ -2289,6 +2385,10 @@
         function loadBlocksIntoEditor(scheduleObj) {
             const blocks = (scheduleObj && Array.isArray(scheduleObj.blocks)) ? scheduleObj.blocks : [];
             schedEditor.enabled = !!(scheduleObj && scheduleObj.enabled);
+            schedEditor.awayEnabled = !!(scheduleObj && scheduleObj.away_schedule_enabled);
+            if (scheduleObj && scheduleObj.schedule_type) {
+                schedEditor.scheduleType = scheduleObj.schedule_type;
+            }
 
             if (blocks.length === 0) {
                 schedEditor.mode = 'weekday_weekend';
@@ -2872,6 +2972,28 @@
                     </div>
 
                     <div class="sheet-section">
+                        <div style="font-size:12px; font-weight:700; color:var(--m3-on-surface-variant); text-transform:uppercase;">Presence &amp; Guest Override</div>
+                        <div class="sheet-row">
+                            <span>Room Occupancy</span>
+                            <select id="room-presence-mode" class="m3-select m3-input-sm" onchange="saveZonePresence(${zone.zone_id})">
+                                <option value="follow_home" ${(zone.presence_mode || 'follow_home') === 'follow_home' ? 'selected' : ''}>Follow House (Home/Away)</option>
+                                <option value="occupied" ${zone.presence_mode === 'occupied' ? 'selected' : ''}>Always Home (Occupied)</option>
+                                <option value="unoccupied" ${zone.presence_mode === 'unoccupied' ? 'selected' : ''}>Empty Room (Setback)</option>
+                            </select>
+                        </div>
+                        <div class="sheet-row">
+                            <div>
+                                <div>Guest Exempt</div>
+                                <div style="font-size:11px; color:var(--m3-on-surface-variant);">Keep room on Home schedule when Guest Mode is active.</div>
+                            </div>
+                            <label class="m3-switch">
+                                <input type="checkbox" id="room-guest-exempt" ${zone.guest_exempt ? 'checked' : ''} onchange="saveZonePresence(${zone.zone_id})">
+                                <span class="m3-switch-track"></span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="sheet-section">
                         <div style="font-size:12px; font-weight:700; color:var(--m3-on-surface-variant); text-transform:uppercase;">Thermostats in Room</div>
                         ${zoneDevices.length === 0 ? `<div style="font-size:12.5px; color:var(--m3-on-surface-variant);">No devices mapped directly.</div>` : zoneDevices.map(d => {
                             const ds = d.state || {};
@@ -2892,6 +3014,7 @@
                     </div>
                 `;
             } else if (activeRoomTab === 'schedule') {
+                const stype = schedEditor.scheduleType || 'home';
                 tabContent = `
                     <div class="sheet-section">
                         <div class="sheet-row">
@@ -2904,6 +3027,21 @@
                                 <span class="m3-switch-track"></span>
                             </label>
                         </div>
+                        <div style="display:flex; gap:8px; margin-top:6px;">
+                            <button class="m3-chip ${stype==='home'?'active':''}" onclick="switchScheduleTypeInSheet(${zone.zone_id}, 'home')">🏠 Home Schedule</button>
+                            <button class="m3-chip ${stype==='away'?'active':''}" onclick="switchScheduleTypeInSheet(${zone.zone_id}, 'away')">🚶 Away Schedule</button>
+                        </div>
+                        ${stype === 'away' ? `
+                        <div class="sheet-row" style="margin-top:8px;">
+                            <div>
+                                <div style="font-weight:600; font-size:13px;">Use Away Schedule Instead of Flat Eco Temp</div>
+                                <div style="font-size:11px; color:var(--m3-on-surface-variant);">When Away Mode is on, follow these blocks instead of one constant temperature.</div>
+                            </div>
+                            <label class="m3-switch">
+                                <input type="checkbox" ${schedEditor.awayEnabled ? 'checked' : ''} onchange="toggleAwayScheduleEnabled(${zone.zone_id}, this.checked)">
+                                <span class="m3-switch-track"></span>
+                            </label>
+                        </div>` : ''}
                     </div>
 
                     <div class="sheet-section">
@@ -2911,8 +3049,8 @@
                     </div>
 
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                        <button class="m3-btn-filled" style="flex:1;" onclick="saveRoomScheduleFromSheet(${zone.zone_id})">✓ Save Room Schedule</button>
-                        <button class="m3-btn-tonal" onclick="openWizardFromZone(${zone.zone_id})">📋 Deploy to More Rooms</button>
+                        <button class="m3-btn-filled" style="flex:1;" onclick="saveRoomScheduleFromSheet(${zone.zone_id})">✓ Save ${stype === 'away' ? 'Away' : 'Home'} Schedule</button>
+                        <button class="m3-btn-tonal" onclick="openWizardFromZone(${zone.zone_id})">📋 Deploy Home to More Rooms</button>
                     </div>
                 `;
             } else if (activeRoomTab === 'skills') {
@@ -2953,8 +3091,8 @@
                     <div class="sheet-section">
                         <div class="sheet-row">
                             <div>
-                                <div style="font-weight:700;">⏱️ Adaptive Early Start</div>
-                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${tp.heating_rate_c_per_hour} °C/h (~${Math.round(tp.minutes_per_degree || 40)}m/°C) · ${tp.sample_count} samples</div>
+                                <div style="font-weight:700;">⏱️ Adaptive Early Start &amp; Optimal Stop</div>
+                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Heat +${tp.heating_rate_c_per_hour} °C/h (~${Math.round(tp.minutes_per_degree || 40)}m/°C) · Cool −${tp.cooling_rate_c_per_hour ?? 0.5} °C/h · ${tp.sample_count} samples</div>
                             </div>
                             <label class="m3-switch">
                                 <input type="checkbox" id="room-adaptive-toggle" ${tp.adaptive_enabled !== false ? 'checked' : ''} onchange="saveRoomEarlyStart(${zone.zone_id})">
@@ -3034,12 +3172,19 @@
                             <div class="sheet-row">
                                 <div>
                                     <div>External Room Temp Calibration</div>
-                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Compute TRV offset from an external room thermometer${(zone.external_sensors && zone.external_sensors.local_temp_offset !== null && zone.external_sensors.local_temp_offset !== undefined) ? ` (last offset: ${zone.external_sensors.local_temp_offset > 0 ? '+' : ''}${zone.external_sensors.local_temp_offset}°C)` : ''}.</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Compensate TRV from an external room thermometer${(zone.external_sensors && zone.external_sensors.local_temp_offset !== null && zone.external_sensors.local_temp_offset !== undefined) ? ` (offset: ${zone.external_sensors.local_temp_offset > 0 ? '+' : ''}${zone.external_sensors.local_temp_offset}°C)` : ''}${(zone.external_sensors && zone.external_sensors.valve_target_c) ? ` · Valve Target: ${zone.external_sensors.valve_target_c}°C` : ''}.</div>
                                 </div>
                                 <label class="m3-switch">
                                     <input type="checkbox" id="ext-temp-en" ${(zone.external_sensors && zone.external_sensors.ext_temp_enabled) ? 'checked' : ''} onchange="saveRoomExternalConfig(${zone.zone_id})">
                                     <span class="m3-switch-track"></span>
                                 </label>
+                            </div>
+                            <div class="sheet-row" style="font-size:12px;">
+                                <span>Smart Valve Control Mode</span>
+                                <select id="ext-valve-mode" class="m3-select m3-input-sm" onchange="saveRoomExternalConfig(${zone.zone_id})">
+                                    <option value="offset" ${((zone.external_sensors && zone.external_sensors.valve_control_mode) || 'offset') === 'offset' ? 'selected' : ''}>Offset Sync (±10°C)</option>
+                                    <option value="valve_target" ${(zone.external_sensors && zone.external_sensors.valve_control_mode) === 'valve_target' ? 'selected' : ''}>Valve Target (Local HomeKit)</option>
+                                </select>
                             </div>
                             <div class="sheet-row" style="font-size:12px;">
                                 <span>Offset threshold &amp; Cloud write</span>
@@ -3129,18 +3274,49 @@
             } catch (e) { showError(e.message); }
         }
 
+        async function switchScheduleTypeInSheet(zoneId, scheduleType) {
+            schedEditor.scheduleType = scheduleType;
+            try {
+                const res = await fetch(`/zones/${zoneId}/schedule?schedule_type=${scheduleType}`);
+                if (res.ok) {
+                    const data = await res.json();
+                    loadBlocksIntoEditor(data);
+                    renderRoomSheetBody();
+                }
+            } catch (e) { showError(e.message); }
+        }
+
+        async function toggleAwayScheduleEnabled(zoneId, enabled) {
+            schedEditor.awayEnabled = enabled;
+            try {
+                const res = await fetch(`/zones/${zoneId}/schedule/away/toggle`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled })
+                });
+                if (!res.ok) throw new Error('Could not toggle Away Schedule');
+                await loadZones();
+                showSuccess(`Away Schedule ${enabled ? 'enabled' : 'disabled'}`);
+            } catch (e) { showError(e.message); }
+        }
+
         async function saveRoomScheduleFromSheet(zoneId) {
             const blocks = buildFlatBlocksFromEditor();
+            const stype = schedEditor.scheduleType || 'home';
+            const payload = { schedule_type: stype, blocks };
+            if (stype === 'home') payload.enabled = schedEditor.enabled;
+            else payload.away_schedule_enabled = schedEditor.awayEnabled;
             try {
                 const res = await fetch(`/zones/${zoneId}/schedule`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: schedEditor.enabled, blocks })
+                    body: JSON.stringify(payload)
                 });
                 if (!res.ok) throw new Error('Could not save schedule');
-                zoneScheduleCache[zoneId] = await res.json();
+                const saved = await res.json();
+                if (stype === 'home') zoneScheduleCache[zoneId] = saved;
                 await loadZones();
-                showSuccess(`Saved ${blocks.length} schedule blocks!`);
+                showSuccess(`Saved ${blocks.length} ${stype} schedule blocks!`);
             } catch (e) { showError(e.message); }
         }
 
@@ -3178,24 +3354,44 @@
             const body = document.getElementById('sheet-body');
             body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Loading skills…</div>';
             try {
-                const [skillsRes, diagRes, winRes, comfortRes, earlyRes, valveRes] = await Promise.all([
+                const [skillsRes, diagRes, winRes, comfortRes, earlyRes, valveRes, insightsRes] = await Promise.all([
                     fetch('/api/skills').then(r => r.json()),
                     fetch('/api/skills/diagnostics').then(r => r.json()).catch(() => ({ anomalies: [] })),
                     fetch('/api/skills/open_window').then(r => r.json()).catch(() => ({ active_windows: {} })),
                     fetch('/api/skills/air_comfort').then(r => r.json()).catch(() => ({ air_comfort: {} })),
                     fetch('/api/skills/early_start').then(r => r.json()).catch(() => ({ profiles: {} })),
-                    fetch('/api/skills/valve_exercise').then(r => r.json()).catch(() => ({ zones: {}, any_active: false }))
+                    fetch('/api/skills/valve_exercise').then(r => r.json()).catch(() => ({ zones: {}, any_active: false })),
+                    fetch('/api/insights').then(r => r.json()).catch(() => null)
                 ]);
+                if (insightsRes) latestInsights = insightsRes;
 
                 const skills = skillsRes.skills || {};
+                const insBanner = insightsRes ? `
+                    <div class="sheet-section" style="border-color:${insightsRes.health_score >= 90 ? 'var(--m3-local)' : (insightsRes.health_score >= 70 ? 'var(--m3-warning)' : 'var(--m3-danger)')};">
+                        <div class="sheet-row">
+                            <div>
+                                <div style="font-weight:700; font-size:15px;">🩺 Home Health Score: ${insightsRes.health_score}/100</div>
+                                <div style="font-size:12px; color:var(--m3-on-surface-variant);">${escapeHtml(insightsRes.summary || '')}</div>
+                            </div>
+                            <button class="m3-btn-tonal" style="padding:6px 12px;font-size:12px;" onclick="openInsightsSheet()">Details →</button>
+                        </div>
+                    </div>
+                ` : '';
                 const keys = ['early_start', 'open_window', 'away_mode', 'valve_exercise', 'air_comfort', 'care_protect'];
-                body.innerHTML = keys.map(k => {
+                body.innerHTML = insBanner + keys.map(k => {
                     const s = skills[k];
                     if (!s) return '';
                     let extra = '';
                     if (k === 'early_start') {
                         const cfg = s.config || {};
                         extra = `
+                            <div class="sheet-row">
+                                <span>Optimal Stop (Coast-in before drop)</span>
+                                <label class="m3-switch">
+                                    <input type="checkbox" ${cfg.optimal_stop_enabled !== false ? 'checked' : ''} onchange="updateSkillConfigParam('${k}', 'optimal_stop_enabled', this.checked)">
+                                    <span class="m3-switch-track"></span>
+                                </label>
+                            </div>
                             <div class="sheet-row">
                                 <span>Weather-Compensated Preheat</span>
                                 <label class="m3-switch">
@@ -3214,6 +3410,16 @@
                     } else if (k === 'away_mode') {
                         const cfg = s.config || {};
                         extra = `
+                            <div class="sheet-row">
+                                <div>
+                                    <div>Guest Mode</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Keep Guest Exempt rooms warm when Away.</div>
+                                </div>
+                                <label class="m3-switch">
+                                    <input type="checkbox" ${cfg.guest_mode ? 'checked' : ''} onchange="toggleGuestMode(this.checked)">
+                                    <span class="m3-switch-track"></span>
+                                </label>
+                            </div>
                             <div class="sheet-row">
                                 <div>
                                     <div>Presence-Aware Overrides</div>
@@ -4068,13 +4274,117 @@
                         window_close_delay_s: parseInt(document.getElementById('ext-win-close-d')?.value || '0', 10),
                         ext_temp_enabled: !!document.getElementById('ext-temp-en')?.checked,
                         temp_threshold_c: parseFloat(document.getElementById('ext-temp-thr')?.value || '0.5'),
-                        apply_offset_to_cloud: !!document.getElementById('ext-temp-cloud')?.checked
+                        apply_offset_to_cloud: !!document.getElementById('ext-temp-cloud')?.checked,
+                        valve_control_mode: document.getElementById('ext-valve-mode')?.value || 'offset'
                     })
                 });
                 if (!res.ok) throw new Error('Could not save external sensor options');
                 await loadZones();
                 showSuccess('External sensor options updated');
             } catch (e) { showError(e.message); }
+        }
+
+        async function openInsightsSheet() {
+            openSheet('insights', 'Actionable Insights & 4h Staleness Guard', '🩺 Home Health Score', () => openInsightsSheet());
+            const body = document.getElementById('sheet-body');
+            body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Inspecting zones &amp; sensors…</div>';
+            try {
+                const res = await fetch('/api/insights');
+                const data = await res.json();
+                latestInsights = data;
+                const list = data.insights || [];
+                const wd = data.weekly_digest || {};
+                const sevIcon = (s) => s === 'critical' ? '🚨' : (s === 'high' ? '⚠️' : (s === 'medium' ? '🟡' : 'ℹ️'));
+                body.innerHTML = `
+                    <div class="stats-mini-grid">
+                        <div class="stat-mini-card"><div class="stat-mini-label">Health Score</div><div class="stat-mini-val">${data.health_score}/100</div></div>
+                        <div class="stat-mini-card"><div class="stat-mini-label">Active / 7d Resolved</div><div class="stat-mini-val">${data.total_active || 0} / ${wd.resolved_7d || 0}</div></div>
+                    </div>
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">Active Recommendations (${list.length})</div>
+                        ${list.length === 0 ? `<div style="font-size:13px; color:var(--m3-success);">✓ All zones, batteries, humidity, and sensors look healthy!</div>` : list.map(i => `
+                            <div style="padding:10px; border:1px solid var(--m3-outline-variant); border-radius:12px; display:flex; flex-direction:column; gap:3px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center;">
+                                    <strong>${sevIcon(i.severity)} ${escapeHtml(i.title)}</strong>
+                                    <span class="m3-chip" style="padding:2px 8px;font-size:11px;">${escapeHtml(i.severity.toUpperCase())}${i.escalated ? ' ↑' : ''}</span>
+                                </div>
+                                <div style="font-size:12px; color:var(--m3-on-surface-variant);">${escapeHtml(i.summary)}</div>
+                                <div style="font-size:11px; color:var(--m3-on-surface-variant);">Persisting: ${i.persisting_days >= 1 ? i.persisting_days + 'd' : i.persisting_hours + 'h'}</div>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+            } catch (e) {
+                body.innerHTML = `<div style="color:var(--m3-danger);">Failed loading insights: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        async function toggleGuestMode(enabled) {
+            try {
+                const res = await fetch('/api/skills/guest', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: !!enabled })
+                });
+                if (!res.ok) throw new Error('Could not update Guest Mode');
+                await loadZones();
+                showSuccess(`Guest Mode ${enabled ? 'enabled' : 'disabled'}`);
+            } catch (e) { showError(e.message); }
+        }
+
+        async function saveZonePresence(zoneId) {
+            const pMode = document.getElementById('room-presence-mode')?.value;
+            const gEx = document.getElementById('room-guest-exempt')?.checked;
+            try {
+                const res = await fetch(`/zones/${zoneId}/presence`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ presence_mode: pMode, guest_exempt: !!gEx })
+                });
+                if (!res.ok) throw new Error('Failed updating room presence');
+                await loadZones();
+                showSuccess('Room presence & guest exemption updated');
+            } catch (e) { showError(e.message); }
+        }
+
+        async function downloadBackupJson() {
+            try {
+                const res = await fetch('/api/backup');
+                if (!res.ok) throw new Error('Backup export failed');
+                const data = await res.json();
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `tado-local-backup-${new Date().toISOString().slice(0,10)}.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+                showSuccess('Backup downloaded');
+            } catch (e) { showError(e.message); }
+        }
+
+        function triggerRestoreBackup() {
+            document.getElementById('restore-backup-input')?.click();
+        }
+
+        async function handleRestoreFileSelected(event) {
+            const file = event.target?.files?.[0];
+            if (!file) return;
+            try {
+                const text = await file.text();
+                const parsed = JSON.parse(text);
+                if (!confirm(`Restore backup exported at ${parsed.exported_at || 'unknown'}? This overwrites local schedules and settings.`)) return;
+                const res = await fetch('/api/restore', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(parsed)
+                });
+                if (!res.ok) throw new Error(await res.text());
+                const result = await res.json();
+                await loadZones();
+                showSuccess(`Restored ${result.restored?.schedules || 0} schedules, ${result.restored?.profiles || 0} profiles`);
+            } catch (e) { showError('Restore error: ' + e.message); }
+            finally { if (event.target) event.target.value = ''; }
         }
 
         // Initialize theme and check bridge pairing / Test Mode after all state is declared

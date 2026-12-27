@@ -68,6 +68,8 @@ class TadoLocalAPI:
         self.offline_devices: Dict[int, float] = {}  # device_id -> first seen offline timestamp
         self._offline_miss_counts: Dict[int, int] = defaultdict(int)
         self._recovery_cooldown: Dict[int, float] = {}
+        self.suppressed_writes: int = 0
+        self.action_guard_max_age_seconds: int = 2700  # 45 minutes fresh state window
 
         # Cleanup tracking
         self.subscribed_characteristics: List[tuple[int, int]] = []
@@ -1292,7 +1294,52 @@ class TadoLocalAPI:
                 results[dev_id] = False
         return results
 
-    async def set_zone_temperature(self, zone_id: int, temperature: float, heating_enabled: bool = True) -> bool:
+    def should_suppress_redundant_write(
+        self,
+        leader_device_id: int,
+        char_updates: Dict[str, Any],
+        max_age_seconds: Optional[int] = None,
+    ) -> bool:
+        """
+        Return True if confirmed current state already matches requested char_updates
+        and the cached reading is still fresh (Action Guard / Redundant-Suppress).
+        """
+        if not leader_device_id or not char_updates:
+            return False
+        if leader_device_id in self.offline_devices:
+            return False
+        cur_state = self.state_manager.get_state_with_optimistic(leader_device_id)
+        if not cur_state:
+            return False
+        max_age = self.action_guard_max_age_seconds if max_age_seconds is None else max_age_seconds
+        last_ts = cur_state.get('last_update')
+        if last_ts is not None and max_age > 0 and (time.time() - float(last_ts)) > max_age:
+            return False
+
+        if 'target_temperature' in char_updates:
+            cur_t = cur_state.get('target_temperature')
+            if cur_t is None or abs(float(cur_t) - float(char_updates['target_temperature'])) > 0.05:
+                return False
+        if 'target_heating_cooling_state' in char_updates:
+            cur_m = cur_state.get('target_heating_cooling_state')
+            if cur_m is None or int(cur_m) != int(char_updates['target_heating_cooling_state']):
+                return False
+        if 'target_humidity' in char_updates:
+            cur_h = cur_state.get('target_humidity')
+            if cur_h is None or abs(float(cur_h) - float(char_updates['target_humidity'])) > 0.5:
+                return False
+
+        self.suppressed_writes += 1
+        return True
+
+    async def set_zone_temperature(
+        self,
+        zone_id: int,
+        temperature: float,
+        heating_enabled: bool = True,
+        *,
+        skip_redundant: bool = False,
+    ) -> bool:
         """
         Set target temperature for a zone directly on its leader device via local HomeKit.
         Used by the local scheduler and API endpoints without calling Tado Cloud.
@@ -1321,6 +1368,15 @@ class TadoLocalAPI:
             'target_temperature': float(temperature),
             'target_heating_cooling_state': 1 if heating_enabled else 0
         }
+
+        if skip_redundant and self.should_suppress_redundant_write(leader_device_id, char_updates):
+            logger.debug(
+                "ActionGuard: Suppressed redundant write on zone %s (temp=%.1f, heat=%s)",
+                zone_id,
+                float(temperature),
+                heating_enabled,
+            )
+            return True
 
         # Apply optimistic state prediction for instant UI feedback
         self.state_manager.set_optimistic_state(leader_device_id, char_updates)

@@ -127,7 +127,9 @@ class DeviceStateManager:
                    z.tado_zone_id,
                    d.is_circuit_driver, z.uuid,
                    z.window_open_time, z.window_rest_time, z.zone_type,
-                   z.cloud_valve_position, z.cloud_valve_updated_at
+                   z.cloud_valve_position, z.cloud_valve_updated_at,
+                   z.presence_mode, z.presence_updated_at,
+                   z.guest_exempt, z.unoccupied_temp
             FROM zones z
             LEFT JOIN devices d ON z.leader_device_id = d.device_id
             ORDER BY z.order_id, z.name
@@ -135,7 +137,8 @@ class DeviceStateManager:
 
         for zone_id, name, leader_device_id, order_id, leader_serial, leader_type, tado_zone_id, is_circuit_driver, \
                 uuid_val, window_open_time, window_rest_time, zone_type, \
-                cloud_valve_position, cloud_valve_updated_at in cursor.fetchall():
+                cloud_valve_position, cloud_valve_updated_at, \
+                presence_mode, presence_updated_at, guest_exempt, unoccupied_temp in cursor.fetchall():
             self.zone_cache[zone_id] = {
                 'zone_id': zone_id,
                 'name': name,
@@ -151,6 +154,10 @@ class DeviceStateManager:
                 'window_rest_time': window_rest_time,
                 'cloud_valve_position': cloud_valve_position,
                 'cloud_valve_updated_at': cloud_valve_updated_at,
+                'presence_mode': presence_mode or 'follow_home',
+                'presence_updated_at': presence_updated_at,
+                'guest_exempt': bool(guest_exempt),
+                'unoccupied_temp': unoccupied_temp,
             }
 
         conn.close()

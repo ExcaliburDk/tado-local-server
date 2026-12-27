@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS zones (
     window_rest_time INTEGER NOT NULL DEFAULT 15,
     cloud_valve_position INTEGER,
     cloud_valve_updated_at TIMESTAMP,
+    presence_mode TEXT NOT NULL DEFAULT 'follow_home',
+    presence_updated_at TIMESTAMP,
+    guest_exempt BOOLEAN NOT NULL DEFAULT 0,
+    unoccupied_temp REAL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (tado_home_id) REFERENCES tado_homes(tado_home_id) ON DELETE CASCADE,
@@ -185,6 +189,7 @@ SCHEDULE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS local_schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     zone_id INTEGER NOT NULL,
+    schedule_type TEXT NOT NULL DEFAULT 'home',
     day_of_week INTEGER NOT NULL,
     start_time TEXT NOT NULL,
     target_temperature REAL NOT NULL,
@@ -194,10 +199,12 @@ CREATE TABLE IF NOT EXISTS local_schedules (
 );
 
 CREATE INDEX IF NOT EXISTS idx_schedules_zone ON local_schedules(zone_id, day_of_week, start_time);
+CREATE INDEX IF NOT EXISTS idx_schedules_zone_type ON local_schedules(zone_id, schedule_type, day_of_week, start_time);
 
 CREATE TABLE IF NOT EXISTS zone_schedule_config (
     zone_id INTEGER PRIMARY KEY,
     enabled BOOLEAN NOT NULL DEFAULT 0,
+    away_schedule_enabled BOOLEAN NOT NULL DEFAULT 0,
     mode TEXT NOT NULL DEFAULT 'local',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
@@ -237,6 +244,8 @@ CREATE TABLE IF NOT EXISTS zone_thermal_profiles (
     heating_rate_c_per_hour REAL NOT NULL DEFAULT 1.5,
     sample_count INTEGER NOT NULL DEFAULT 0,
     last_learned_rate REAL,
+    cooling_rate_c_per_hour REAL NOT NULL DEFAULT 0.5,
+    cooling_sample_count INTEGER NOT NULL DEFAULT 0,
     max_preheat_minutes INTEGER NOT NULL DEFAULT 120,
     adaptive_enabled BOOLEAN NOT NULL DEFAULT 1,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -279,8 +288,23 @@ CREATE TABLE IF NOT EXISTS zone_external_sensors (
     apply_offset_to_cloud BOOLEAN NOT NULL DEFAULT 0,
     local_temp_offset REAL,
     last_offset_applied_at TIMESTAMP,
+    valve_control_mode TEXT NOT NULL DEFAULT 'offset',
+    valve_target_c REAL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS insight_history (
+    insight_key TEXT PRIMARY KEY,
+    zone_id INTEGER,
+    insight_type TEXT NOT NULL,
+    first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP,
+    base_severity TEXT NOT NULL DEFAULT 'medium',
+    current_severity TEXT NOT NULL DEFAULT 'medium',
+    title TEXT,
+    summary TEXT
 );
 
 CREATE TABLE IF NOT EXISTS zone_temperature_limits (
@@ -306,7 +330,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 10
+    SUPPORTED_SCHEMA_VERSION = 11
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -521,6 +545,38 @@ def ensure_schema_and_migrate(db_path: str):
                     pass
             conn.execute("PRAGMA user_version = 10")
             current_version = 10
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 11: Tier 1 features (away schedules, zone presence/guest, cooling rate, valve target mode, insight history)
+    if current_version < 11:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in (
+                "ALTER TABLE zones ADD COLUMN presence_mode TEXT NOT NULL DEFAULT 'follow_home'",
+                "ALTER TABLE zones ADD COLUMN presence_updated_at TIMESTAMP",
+                "ALTER TABLE zones ADD COLUMN guest_exempt BOOLEAN NOT NULL DEFAULT 0",
+                "ALTER TABLE zones ADD COLUMN unoccupied_temp REAL",
+                "ALTER TABLE local_schedules ADD COLUMN schedule_type TEXT NOT NULL DEFAULT 'home'",
+                "ALTER TABLE zone_schedule_config ADD COLUMN away_schedule_enabled BOOLEAN NOT NULL DEFAULT 0",
+                "ALTER TABLE zone_thermal_profiles ADD COLUMN cooling_rate_c_per_hour REAL NOT NULL DEFAULT 0.5",
+                "ALTER TABLE zone_thermal_profiles ADD COLUMN cooling_sample_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE zone_external_sensors ADD COLUMN valve_control_mode TEXT NOT NULL DEFAULT 'offset'",
+                "ALTER TABLE zone_external_sensors ADD COLUMN valve_target_c REAL",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            _apply_script_tolerant(conn, SCHEDULE_SCHEMA)
+            _apply_script_tolerant(conn, SKILLS_SCHEMA)
+            conn.execute("PRAGMA user_version = 11")
+            current_version = 11
             conn.commit()
         except Exception:
             try:

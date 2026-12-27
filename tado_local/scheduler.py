@@ -80,6 +80,8 @@ class LocalScheduler:
         for stmt in (
             "ALTER TABLE zone_manual_overrides ADD COLUMN presence_aware BOOLEAN NOT NULL DEFAULT 1",
             "ALTER TABLE zone_manual_overrides ADD COLUMN presence_state_at_start TEXT",
+            "ALTER TABLE local_schedules ADD COLUMN schedule_type TEXT NOT NULL DEFAULT 'home'",
+            "ALTER TABLE zone_schedule_config ADD COLUMN away_schedule_enabled BOOLEAN NOT NULL DEFAULT 0",
         ):
             try:
                 conn.execute(stmt)
@@ -301,35 +303,41 @@ class LocalScheduler:
             conn.close()
         return conn
 
-    def get_zone_schedule(self, zone_id: int) -> Dict[str, Any]:
-        """Retrieve the schedule and enabled status for a given zone."""
+    def get_zone_schedule(self, zone_id: int, schedule_type: str = "home") -> Dict[str, Any]:
+        """Retrieve the schedule and enabled status for a given zone ('home' or 'away')."""
+        stype = (schedule_type or "home").strip().lower()
+        if stype not in ("home", "away"):
+            stype = "home"
         conn = self._get_connection()
         try:
             cur = conn.cursor()
             # Fetch config
             cur.execute(
-                "SELECT enabled, mode, updated_at FROM zone_schedule_config WHERE zone_id = ?",
+                "SELECT enabled, away_schedule_enabled, mode, updated_at FROM zone_schedule_config WHERE zone_id = ?",
                 (zone_id,)
             )
             config_row = cur.fetchone()
             enabled = bool(config_row["enabled"]) if config_row else False
+            away_sched_enabled = bool(config_row["away_schedule_enabled"]) if (config_row and "away_schedule_enabled" in config_row.keys()) else False
             mode = config_row["mode"] if config_row else "local"
 
             # Fetch blocks
             cur.execute(
                 """
-                SELECT id, zone_id, day_of_week, start_time, target_temperature
+                SELECT id, zone_id, COALESCE(schedule_type, 'home') as schedule_type,
+                       day_of_week, start_time, target_temperature
                 FROM local_schedules
-                WHERE zone_id = ?
+                WHERE zone_id = ? AND COALESCE(schedule_type, 'home') = ?
                 ORDER BY day_of_week ASC, start_time ASC
                 """,
-                (zone_id,)
+                (zone_id, stype)
             )
             rows = cur.fetchall()
             blocks = [
                 {
                     "id": row["id"],
                     "zone_id": row["zone_id"],
+                    "schedule_type": row["schedule_type"],
                     "day_of_week": row["day_of_week"],
                     "start_time": row["start_time"],
                     "target_temperature": float(row["target_temperature"]),
@@ -340,11 +348,13 @@ class LocalScheduler:
             conn.close()
 
         # Determine currently active block for preview
-        active_block = self.get_active_block(zone_id)
+        active_block = self.get_active_block(zone_id, schedule_type=stype)
 
         return {
             "zone_id": zone_id,
+            "schedule_type": stype,
             "enabled": enabled,
+            "away_schedule_enabled": away_sched_enabled,
             "mode": mode,
             "blocks": blocks,
             "active_block": active_block,
@@ -354,32 +364,75 @@ class LocalScheduler:
         """Retrieve schedule config and block counts for all zones."""
         configs = {}
         counts = {}
+        away_counts = {}
         summary = {}
 
         conn = self._get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("SELECT zone_id, enabled, mode FROM zone_schedule_config")
-            configs = {row["zone_id"]: {"enabled": bool(row["enabled"]), "mode": row["mode"]} for row in cur.fetchall()}
+            cur.execute("SELECT zone_id, enabled, away_schedule_enabled, mode FROM zone_schedule_config")
+            configs = {
+                row["zone_id"]: {
+                    "enabled": bool(row["enabled"]),
+                    "away_schedule_enabled": bool(row["away_schedule_enabled"]) if "away_schedule_enabled" in row.keys() else False,
+                    "mode": row["mode"],
+                }
+                for row in cur.fetchall()
+            }
 
-            cur.execute("SELECT zone_id, COUNT(*) as count FROM local_schedules GROUP BY zone_id")
+            cur.execute("SELECT zone_id, COUNT(*) as count FROM local_schedules WHERE COALESCE(schedule_type, 'home') = 'home' GROUP BY zone_id")
             counts = {row["zone_id"]: row["count"] for row in cur.fetchall()}
+
+            cur.execute("SELECT zone_id, COUNT(*) as count FROM local_schedules WHERE schedule_type = 'away' GROUP BY zone_id")
+            away_counts = {row["zone_id"]: row["count"] for row in cur.fetchall()}
 
             cur.execute("SELECT zone_id, name FROM zones")
             for row in cur.fetchall():
                 zid = row["zone_id"]
-                cfg = configs.get(zid, {"enabled": False, "mode": "local"})
+                cfg = configs.get(zid, {"enabled": False, "away_schedule_enabled": False, "mode": "local"})
                 summary[zid] = {
                     "zone_id": zid,
                     "name": row["name"],
                     "enabled": cfg["enabled"],
+                    "away_schedule_enabled": cfg.get("away_schedule_enabled", False),
                     "mode": cfg["mode"],
                     "block_count": counts.get(zid, 0),
+                    "away_block_count": away_counts.get(zid, 0),
                 }
         finally:
             conn.close()
 
         return summary
+
+    def set_zone_away_schedule_enabled(self, zone_id: int, enabled: bool) -> Dict[str, Any]:
+        """Toggle separate Away schedule usage on/off for a zone."""
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_schedule_config (zone_id, away_schedule_enabled, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    away_schedule_enabled = excluded.away_schedule_enabled,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, 1 if enabled else 0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.last_applied_block.pop(zone_id, None)
+        return {"zone_id": zone_id, "away_schedule_enabled": enabled}
+
+    def get_zone_away_target(
+        self, zone_id: int, now: Optional[datetime.datetime] = None
+    ) -> Optional[float]:
+        """Return target temperature from zone's dedicated Away schedule if enabled & populated."""
+        sched = self.get_zone_schedule(zone_id, schedule_type="away")
+        if not sched.get("away_schedule_enabled") or not sched.get("blocks"):
+            return None
+        blk = self.get_active_block(zone_id, now=now, schedule_type="away")
+        return float(blk["target_temperature"]) if blk else None
 
     def set_zone_enabled(self, zone_id: int, enabled: bool) -> Dict[str, Any]:
         """Toggle local schedule overrule on/off for a zone."""
@@ -410,9 +463,14 @@ class LocalScheduler:
         self,
         zone_id: int,
         blocks: List[Dict[str, Any]],
-        enabled: Optional[bool] = None
+        enabled: Optional[bool] = None,
+        schedule_type: str = "home",
+        away_schedule_enabled: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Save schedule blocks for a zone and optionally update enabled state."""
+        """Save schedule blocks ('home' or 'away') for a zone and optionally update enabled state."""
+        stype = (schedule_type or "home").strip().lower()
+        if stype not in ("home", "away"):
+            stype = "home"
         conn = self._get_connection()
         try:
             cur = conn.cursor()
@@ -428,9 +486,23 @@ class LocalScheduler:
                     """,
                     (zone_id, 1 if enabled else 0)
                 )
+            if away_schedule_enabled is not None:
+                cur.execute(
+                    """
+                    INSERT INTO zone_schedule_config (zone_id, away_schedule_enabled, updated_at)
+                    VALUES (?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(zone_id) DO UPDATE SET
+                        away_schedule_enabled = excluded.away_schedule_enabled,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (zone_id, 1 if away_schedule_enabled else 0)
+                )
 
-            # Replace existing blocks
-            cur.execute("DELETE FROM local_schedules WHERE zone_id = ?", (zone_id,))
+            # Replace existing blocks for this schedule_type
+            cur.execute(
+                "DELETE FROM local_schedules WHERE zone_id = ? AND COALESCE(schedule_type, 'home') = ?",
+                (zone_id, stype),
+            )
 
             for b in blocks:
                 day = int(b.get("day_of_week", -1))
@@ -446,10 +518,10 @@ class LocalScheduler:
 
                 cur.execute(
                     """
-                    INSERT INTO local_schedules (zone_id, day_of_week, start_time, target_temperature)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO local_schedules (zone_id, schedule_type, day_of_week, start_time, target_temperature)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (zone_id, day, norm_time, temp)
+                    (zone_id, stype, day, norm_time, temp)
                 )
 
             conn.commit()
@@ -458,9 +530,9 @@ class LocalScheduler:
 
         # Invalidate last applied cache so new schedule is applied
         self.last_applied_block.pop(zone_id, None)
-        logger.info(f"Saved {len(blocks)} local schedule blocks for zone {zone_id}")
+        logger.info(f"Saved {len(blocks)} local {stype} schedule blocks for zone {zone_id}")
 
-        return self.get_zone_schedule(zone_id)
+        return self.get_zone_schedule(zone_id, schedule_type=stype)
 
     # ------------------------------------------------------------------
     # Named Schedule Profiles (multi-zone snapshots)
@@ -645,16 +717,20 @@ class LocalScheduler:
     def get_active_block(
         self,
         zone_id: int,
-        now: Optional[datetime.datetime] = None
+        now: Optional[datetime.datetime] = None,
+        schedule_type: str = "home",
     ) -> Optional[Dict[str, Any]]:
         """
-        Determine which schedule block is active right now for a given zone.
+        Determine which schedule block is active right now for a given zone ('home' or 'away').
         Handles wrapping around midnight to the prior day's last block if the current time
         is before the day's first scheduled block.
         """
         now = now or datetime.datetime.now()
         current_weekday = now.weekday()  # 0=Monday, ..., 6=Sunday
         current_time_str = now.strftime("%H:%M")
+        stype = (schedule_type or "home").strip().lower()
+        if stype not in ("home", "away"):
+            stype = "home"
 
         conn = self._get_connection()
         try:
@@ -663,10 +739,10 @@ class LocalScheduler:
                 """
                 SELECT id, zone_id, day_of_week, start_time, target_temperature
                 FROM local_schedules
-                WHERE zone_id = ?
+                WHERE zone_id = ? AND COALESCE(schedule_type, 'home') = ?
                 ORDER BY start_time ASC
                 """,
-                (zone_id,)
+                (zone_id, stype)
             )
             all_blocks = [dict(row) for row in cur.fetchall()]
         finally:
@@ -719,7 +795,8 @@ class LocalScheduler:
     def get_next_block(
         self,
         zone_id: int,
-        now: Optional[datetime.datetime] = None
+        now: Optional[datetime.datetime] = None,
+        schedule_type: str = "home",
     ) -> Optional[Tuple[Dict[str, Any], int]]:
         """
         Find the next schedule block (today or first block tomorrow across midnight)
@@ -729,6 +806,9 @@ class LocalScheduler:
         current_weekday = now.weekday()
         current_time_str = now.strftime("%H:%M")
         now_minutes = now.hour * 60 + now.minute
+        stype = (schedule_type or "home").strip().lower()
+        if stype not in ("home", "away"):
+            stype = "home"
 
         conn = self._get_connection()
         try:
@@ -737,10 +817,10 @@ class LocalScheduler:
                 """
                 SELECT id, zone_id, day_of_week, start_time, target_temperature
                 FROM local_schedules
-                WHERE zone_id = ?
+                WHERE zone_id = ? AND COALESCE(schedule_type, 'home') = ?
                 ORDER BY start_time ASC
                 """,
-                (zone_id,)
+                (zone_id, stype)
             )
             all_blocks = [dict(row) for row in cur.fetchall()]
         finally:
@@ -803,8 +883,9 @@ class LocalScheduler:
         finally:
             conn.close()
 
-        # Check if Skills override schedule (Away Mode, Holiday Mode, Open Window, Valve Exercise)
+        # Check if Skills override schedule (Holiday Mode, Away Mode + Away Schedule + Per-Room Presence, Open Window, Valve Exercise)
         skills = getattr(self.api, "skills_manager", None)
+        active_sched_type = "home"
         if skills:
             if hasattr(skills, "check_and_expire_holiday"):
                 try:
@@ -819,7 +900,38 @@ class LocalScheduler:
                         return None
                 except Exception:
                     pass
-            if hasattr(skills, "get_away_status"):
+
+            used_presence_resolver = False
+            if hasattr(skills, "resolve_zone_presence_behavior"):
+                try:
+                    behavior = skills.resolve_zone_presence_behavior(zone_id)
+                    if isinstance(behavior, str) and behavior in (
+                        "home_schedule", "away_or_setback", "unoccupied_setback"
+                    ):
+                        used_presence_resolver = True
+                        if behavior == "unoccupied_setback":
+                            rp = skills.get_zone_presence(zone_id)
+                            sb_temp = rp.get("unoccupied_temp") if isinstance(rp, dict) else None
+                            if sb_temp is None and hasattr(skills, "get_away_status"):
+                                aw_st = skills.get_away_status()
+                                sb_temp = aw_st.get("away_temp", 16.0) if isinstance(aw_st, dict) else 16.0
+                            sb_key = ("presence", "unoccupied", float(sb_temp))
+                            if force or self.last_applied_block.get(zone_id) != sb_key:
+                                ok = await self.api.set_zone_temperature(zone_id, float(sb_temp))
+                                if ok:
+                                    self.last_applied_block[zone_id] = sb_key
+                                    return float(sb_temp)
+                            return None
+                        elif behavior == "away_or_setback":
+                            away_sched = self.get_zone_schedule(zone_id, schedule_type="away")
+                            if away_sched.get("away_schedule_enabled") and away_sched.get("blocks"):
+                                active_sched_type = "away"
+                            else:
+                                return None
+                except Exception:
+                    used_presence_resolver = False
+
+            if not used_presence_resolver and hasattr(skills, "get_away_status"):
                 try:
                     away_status = skills.get_away_status()
                     if isinstance(away_status, dict) and away_status.get("enabled") and away_status.get("is_away"):
@@ -840,7 +952,6 @@ class LocalScheduler:
             return None
 
         if skills:
-
             # Check Early Start if next block is approaching
             if hasattr(skills, "check_early_start"):
                 try:
@@ -848,7 +959,7 @@ class LocalScheduler:
                         not hasattr(skills, "is_skill_enabled")
                         or skills.is_skill_enabled("early_start", zone_id=zone_id)
                     )
-                    next_info = self.get_next_block(zone_id, now=now) if early_enabled else None
+                    next_info = self.get_next_block(zone_id, now=now, schedule_type=active_sched_type) if early_enabled else None
                     if next_info:
                         next_block, minutes_until = next_info
                         early_key = (
@@ -886,11 +997,45 @@ class LocalScheduler:
                 except Exception as e:
                     logger.debug(f"[LocalScheduler] Early start check skipped: {e}")
 
-        active_block = self.get_active_block(zone_id, now=now)
+        active_block = self.get_active_block(zone_id, now=now, schedule_type=active_sched_type)
         if not active_block:
             return None
 
+        # Check Optimal Stop / Coast-in before a cooler upcoming block
+        if skills and hasattr(skills, "check_optimal_stop"):
+            try:
+                next_info = self.get_next_block(zone_id, now=now, schedule_type=active_sched_type)
+                if next_info:
+                    next_block, minutes_until = next_info
+                    opt_key_prefix = (next_block["day_of_week"], next_block["start_time"], "optimal_stop")
+                    last_key = self.last_applied_block.get(zone_id)
+                    if not force and isinstance(last_key, tuple) and len(last_key) >= 3 and last_key[:3] == opt_key_prefix:
+                        return None
+                    zone_info = self.api.state_manager.zone_cache.get(zone_id, {}) if (self.api and hasattr(self.api, "state_manager") and self.api.state_manager) else {}
+                    leader_id = zone_info.get("leader_device_id")
+                    cur_state = self.api.state_manager.get_current_state(leader_id) if (leader_id and self.api and self.api.state_manager) else {}
+                    current_temp = cur_state.get("current_temperature")
+                    if current_temp is not None:
+                        coast_temp = skills.check_optimal_stop(
+                            zone_id=zone_id,
+                            current_temp=float(current_temp),
+                            current_target=float(active_block["target_temperature"]),
+                            next_block_temp=float(next_block["target_temperature"]),
+                            minutes_until_block=minutes_until,
+                        )
+                        if isinstance(coast_temp, (int, float)) and not isinstance(coast_temp, bool):
+                            opt_key = (*opt_key_prefix, coast_temp)
+                            if force or last_key != opt_key:
+                                success = await self.api.set_zone_temperature(zone_id, coast_temp)
+                                if success:
+                                    self.last_applied_block[zone_id] = opt_key
+                                    return coast_temp
+                            return None
+            except Exception as e:
+                logger.debug(f"[LocalScheduler] Optimal stop check skipped: {e}")
+
         block_key = (
+            active_sched_type,
             active_block["day_of_week"],
             active_block["start_time"],
             active_block["target_temperature"]

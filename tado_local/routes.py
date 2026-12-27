@@ -128,6 +128,8 @@ class ScheduleBlockModel(BaseModel):
 
 class ScheduleSaveRequest(BaseModel):
     enabled: Optional[bool] = None
+    schedule_type: str = "home"
+    away_schedule_enabled: Optional[bool] = None
     blocks: List[ScheduleBlockModel] = []
 
 
@@ -182,6 +184,29 @@ class ExternalSensorsConfigRequest(BaseModel):
     temp_threshold_c: Optional[float] = Field(default=None, ge=0.1, le=5.0)
     temp_cooldown_m: Optional[int] = Field(default=None, ge=0, le=1440)
     apply_offset_to_cloud: Optional[bool] = None
+    valve_control_mode: Optional[str] = None
+
+
+class ZonePresenceRequest(BaseModel):
+    presence_mode: Optional[str] = None
+    guest_exempt: Optional[bool] = None
+    unoccupied_temp: Optional[float] = Field(default=None, ge=5.0, le=25.0)
+    clear_unoccupied_temp: bool = False
+
+
+class GuestModeRequest(BaseModel):
+    enabled: bool
+    guest_zone_ids: Optional[List[int]] = None
+
+
+class RestoreBackupRequest(BaseModel):
+    backup_version: int = 1
+    zones: Optional[List[Dict[str, Any]]] = None
+    schedules: Optional[List[Dict[str, Any]]] = None
+    schedule_profiles: Optional[List[Dict[str, Any]]] = None
+    skills: Optional[Dict[str, Any]] = None
+    thermal_profiles: Optional[List[Dict[str, Any]]] = None
+    cloud_sync_settings: Optional[Dict[str, Any]] = None
 
 
 class ExternalWindowEventRequest(BaseModel):
@@ -377,6 +402,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
 
             devices = tado_api.state_manager.get_all_devices()
 
+            suppressed_raw = getattr(tado_api, 'suppressed_writes', 0)
+            suppressed_val = int(suppressed_raw) if isinstance(suppressed_raw, (int, float)) and not isinstance(suppressed_raw, bool) else 0
+
             status = {
                 "status": "connected",
                 "version": __version__,
@@ -387,10 +415,21 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 "active_listeners": len(tado_api.event_listeners),
                 "events_received": tado_api.change_tracker.get('events_received', 0),
                 "polling_changes": tado_api.change_tracker.get('polling_changes', 0),
+                "suppressed_writes": suppressed_val,
                 "uptime": time.time() - (tado_api.last_update or time.time()),
                 "timezone": os.environ.get("TZ") or (datetime.now().astimezone().tzname() or "UTC"),
                 "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
+
+            skills_mgr = getattr(tado_api, 'skills_manager', None)
+            if skills_mgr and hasattr(skills_mgr, 'get_insights'):
+                try:
+                    ins = skills_mgr.get_insights()
+                    if isinstance(ins, dict):
+                        status["health_score"] = ins.get("health_score", 100)
+                        status["active_insights"] = ins.get("total_active", 0)
+                except Exception:
+                    pass
 
             # Add cloud API status if available
             if hasattr(tado_api, 'cloud_api') and tado_api.cloud_api:
@@ -870,7 +909,11 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
 
             zone_sched = sched_summary.get(zone_id, {}) if isinstance(sched_summary, dict) else {}
             is_sched_enabled = bool(zone_sched.get('enabled', False)) if isinstance(zone_sched, dict) else False
+            is_away_sched_enabled = bool(zone_sched.get('away_schedule_enabled', False)) if isinstance(zone_sched, dict) else False
             sched_blocks_count = int(zone_sched.get('block_count', 0)) if isinstance(zone_sched, dict) else 0
+            away_sched_blocks_count = int(zone_sched.get('away_block_count', 0)) if isinstance(zone_sched, dict) else 0
+            opt_active_map = getattr(skills, 'optimal_stop_active', None) if skills else None
+            opt_active = opt_active_map.get(zone_id) if isinstance(opt_active_map, dict) else None
 
             air_comfort = None
             air_enabled = (
@@ -906,6 +949,12 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'max_temp': MAX_TARGET_TEMPERATURE,
                 'local_schedule_enabled': is_sched_enabled,
                 'local_schedule_blocks': sched_blocks_count,
+                'away_schedule_enabled': is_away_sched_enabled,
+                'away_schedule_blocks': away_sched_blocks_count,
+                'presence_mode': zone_info.get('presence_mode', 'follow_home'),
+                'guest_exempt': bool(zone_info.get('guest_exempt', False)),
+                'unoccupied_temp': zone_info.get('unoccupied_temp'),
+                'optimal_stop': opt_active,
                 'control_source': 'local' if is_sched_enabled else 'tado_cloud',
                 'open_window_active': bool(open_windows.get(zone_id)) if isinstance(open_windows, dict) else False,
                 'open_window_remaining': open_windows.get(zone_id, {}).get('remaining_seconds') if isinstance(open_windows, dict) and isinstance(open_windows.get(zone_id), dict) else None,
@@ -963,6 +1012,18 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             else None
         )
         outdoor_weather = raw_weather if isinstance(raw_weather, dict) else None
+        raw_guest = (
+            skills.get_guest_status()
+            if (skills and hasattr(skills, 'get_guest_status'))
+            else None
+        )
+        guest_mode = raw_guest if isinstance(raw_guest, dict) else None
+        raw_insights = (
+            skills.get_insights()
+            if (skills and hasattr(skills, 'get_insights'))
+            else None
+        )
+        insights_summary = raw_insights if isinstance(raw_insights, dict) else None
 
         return {
             'homes': homes,
@@ -970,6 +1031,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             'count': len(zones),
             'away_mode': away_status,
             'holiday_mode': holiday_status,
+            'guest_mode': guest_mode,
+            'insights': insights_summary,
             'active_schedule_profile': active_profile,
             'outdoor_weather': outdoor_weather,
         }
@@ -1442,6 +1505,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 duration_minutes: Optional[int] = None,
                 until_next_block: Optional[bool] = False,
                 presence_aware: Optional[bool] = None,
+                skip_redundant: bool = False,
                 api_key: Optional[str] = Depends(get_api_key)
              ):
         """
@@ -1664,6 +1728,28 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             )
             changes.append(f"mode={resolved_mode}")
         logger.info(f"Zone {zone_id} ({zone_name}): {', '.join(changes)}")
+
+        # Action Guard / Redundant-Suppress when caller opts in
+        if (
+            skip_redundant
+            and temperature != -1
+            and hasattr(tado_api, 'should_suppress_redundant_write')
+            and tado_api.should_suppress_redundant_write(leader_device_id, char_updates) is True
+        ):
+            return {
+                'success': True,
+                'zone_id': zone_id,
+                'zone_name': zone_name,
+                'leader_device_id': leader_device_id,
+                'leader_serial': leader_serial,
+                'handling': 'suppressed_redundant',
+                'applied': {
+                    'target_temperature': resolved_temperature,
+                    'heating_enabled': resolved_heating_enabled,
+                    'heating_mode': resolved_mode,
+                    'persistant': use_cloud_persistant_call
+                }
+            }
 
         # Apply optimistic state prediction for immediate UI feedback
         optimistic_state = {}
@@ -1985,7 +2071,47 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             temp_threshold_c=req.temp_threshold_c,
             temp_cooldown_m=req.temp_cooldown_m,
             apply_offset_to_cloud=req.apply_offset_to_cloud,
+            valve_control_mode=req.valve_control_mode,
         )
+
+    @app.get("/zones/{zone_id}/presence", tags=["Zones"])
+    async def get_zone_presence(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Get per-room presence override and Guest Mode exemption for a zone."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_zone_presence'):
+            raise HTTPException(status_code=501, detail="Zone presence not supported")
+        return skills.get_zone_presence(zone_id)
+
+    @app.post("/zones/{zone_id}/presence", tags=["Zones"])
+    async def set_zone_presence(
+        zone_id: int,
+        req: ZonePresenceRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Update per-room presence override ('follow_home', 'occupied', 'unoccupied') or guest exemption."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'set_zone_presence'):
+            raise HTTPException(status_code=501, detail="Zone presence not supported")
+        try:
+            return await skills.set_zone_presence(
+                zone_id,
+                presence_mode=req.presence_mode,
+                guest_exempt=req.guest_exempt,
+                unoccupied_temp=req.unoccupied_temp,
+                clear_unoccupied_temp=req.clear_unoccupied_temp,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/zones/{zone_id}/external/window", tags=["Zones"])
     async def report_zone_external_window(
@@ -2031,8 +2157,12 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         )
 
     @app.get("/zones/{zone_id}/schedule", tags=["Schedules"])
-    async def get_zone_schedule(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
-        """Get local schedule configuration and blocks for a zone."""
+    async def get_zone_schedule(
+        zone_id: int,
+        schedule_type: str = "home",
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Get local schedule configuration and blocks ('home' or 'away') for a zone."""
         tado_api = get_tado_api()
         if not tado_api:
             raise HTTPException(status_code=503, detail="API not initialized")
@@ -2040,7 +2170,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         if not scheduler:
             raise HTTPException(status_code=503, detail="Local scheduler not available")
         try:
-            return scheduler.get_zone_schedule(zone_id)
+            return scheduler.get_zone_schedule(zone_id, schedule_type=schedule_type)
         except Exception as e:
             logger.error(f"Error getting schedule for zone {zone_id}: {e}")
             raise HTTPException(status_code=500, detail=str(e))
@@ -2051,7 +2181,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         request: ScheduleSaveRequest,
         api_key: Optional[str] = Depends(get_api_key)
     ):
-        """Save local schedule blocks and/or enabled state for a zone."""
+        """Save local schedule blocks ('home' or 'away') and/or enabled state for a zone."""
         tado_api = get_tado_api()
         if not tado_api:
             raise HTTPException(status_code=503, detail="API not initialized")
@@ -2060,7 +2190,13 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             raise HTTPException(status_code=503, detail="Local scheduler not available")
         try:
             blocks = [b.dict() for b in request.blocks]
-            result = scheduler.save_zone_schedule(zone_id, blocks, enabled=request.enabled)
+            result = scheduler.save_zone_schedule(
+                zone_id,
+                blocks,
+                enabled=request.enabled,
+                schedule_type=request.schedule_type,
+                away_schedule_enabled=request.away_schedule_enabled,
+            )
             # If enabled, evaluate immediately so changes take effect
             if result.get("enabled"):
                 await scheduler.evaluate_zone(zone_id, force=True)
@@ -2068,6 +2204,22 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         except Exception as e:
             logger.error(f"Error saving schedule for zone {zone_id}: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/zones/{zone_id}/schedule/away/toggle", tags=["Schedules"])
+    async def toggle_zone_away_schedule(
+        zone_id: int,
+        request: ScheduleToggleRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Toggle dedicated Away schedule on/off for a zone."""
+        tado_api = get_tado_api()
+        scheduler = getattr(tado_api, 'scheduler', None) if tado_api else None
+        if not scheduler or not hasattr(scheduler, 'set_zone_away_schedule_enabled'):
+            raise HTTPException(status_code=503, detail="Away schedule not available")
+        res = scheduler.set_zone_away_schedule_enabled(zone_id, request.enabled)
+        if hasattr(scheduler, 'evaluate_zone'):
+            await scheduler.evaluate_zone(zone_id, force=True)
+        return res
 
     @app.post("/zones/{zone_id}/schedule/toggle", tags=["Schedules"])
     async def toggle_zone_schedule(
@@ -2388,6 +2540,39 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         except Exception as e:
             logger.error(f"Error getting diagnostics: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/insights", tags=["Skills"])
+    async def get_actionable_insights(api_key: Optional[str] = Depends(get_api_key)):
+        """Get aggregated Actionable Insights, Health Score (0-100), and 4h staleness diagnostics."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_insights'):
+            raise HTTPException(status_code=503, detail="Insights engine not available")
+        return skills.get_insights()
+
+    @app.get("/api/skills/guest", tags=["Skills"])
+    async def get_guest_mode_status(api_key: Optional[str] = Depends(get_api_key)):
+        """Get Guest Mode status and per-zone guest exemptions."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_guest_status'):
+            raise HTTPException(status_code=503, detail="Guest mode not available")
+        return skills.get_guest_status()
+
+    @app.post("/api/skills/guest", tags=["Skills"])
+    async def update_guest_mode(
+        request: GuestModeRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Enable or disable Guest Mode (keeps exempted rooms warm even when Away)."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'set_guest_mode'):
+            raise HTTPException(status_code=503, detail="Guest mode not available")
+        return await skills.set_guest_mode(
+            enabled=request.enabled,
+            guest_zone_ids=request.guest_zone_ids,
+        )
 
     @app.get("/api/skills/balancing", tags=["Skills"])
     async def get_hydraulic_balancing(api_key: Optional[str] = Depends(get_api_key)):
@@ -3398,6 +3583,472 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         except Exception as e:
             logger.error(f"Error updating cloud sync settings: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/backup", tags=["Admin"])
+    async def export_backup(api_key: Optional[str] = Depends(get_api_key)):
+        """Export full server configuration, schedules, profiles, skills, and thermal tuning as JSON."""
+        tado_api = get_tado_api()
+        if not tado_api or not getattr(tado_api, 'state_manager', None):
+            raise HTTPException(status_code=503, detail="API not initialized")
+
+        db_path = tado_api.state_manager.db_path
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            zones_rows = [dict(r) for r in conn.execute(
+                """
+                SELECT zone_id, tado_zone_id, name, zone_type, window_open_time, window_rest_time,
+                       presence_mode, guest_exempt, unoccupied_temp
+                FROM zones ORDER BY zone_id ASC
+                """
+            ).fetchall()]
+            limits_map = {
+                int(r["zone_id"]): {
+                    "min_temp": r["min_temp"],
+                    "max_temp": r["max_temp"],
+                    "child_lock": bool(r["child_lock"]),
+                }
+                for r in conn.execute("SELECT * FROM zone_temperature_limits").fetchall()
+            }
+            ext_map = {
+                int(r["zone_id"]): {
+                    k: r[k] for k in r.keys() if k != "updated_at"
+                }
+                for r in conn.execute("SELECT * FROM zone_external_sensors").fetchall()
+            }
+            for zr in zones_rows:
+                zid = int(zr["zone_id"])
+                zr["limits"] = limits_map.get(zid)
+                zr["external_sensors"] = ext_map.get(zid)
+
+            sched_cfg = {
+                int(r["zone_id"]): dict(r)
+                for r in conn.execute("SELECT * FROM zone_schedule_config").fetchall()
+            }
+            sched_blocks: Dict[int, Dict[str, List[Dict[str, Any]]]] = {}
+            for r in conn.execute(
+                "SELECT zone_id, COALESCE(schedule_type, 'home') as schedule_type, day_of_week, start_time, target_temperature FROM local_schedules ORDER BY zone_id, schedule_type, day_of_week, start_time"
+            ).fetchall():
+                zid = int(r["zone_id"])
+                stype = r["schedule_type"]
+                sched_blocks.setdefault(zid, {}).setdefault(stype, []).append({
+                    "day_of_week": int(r["day_of_week"]),
+                    "start_time": r["start_time"],
+                    "target_temperature": float(r["target_temperature"]),
+                })
+
+            schedules_export = []
+            for zid in sorted(set(sched_cfg.keys()) | set(sched_blocks.keys()) | {int(z["zone_id"]) for z in zones_rows}):
+                cfg = sched_cfg.get(zid, {})
+                schedules_export.append({
+                    "zone_id": zid,
+                    "enabled": bool(cfg.get("enabled", False)),
+                    "away_schedule_enabled": bool(cfg.get("away_schedule_enabled", False)),
+                    "home_blocks": sched_blocks.get(zid, {}).get("home", []),
+                    "away_blocks": sched_blocks.get(zid, {}).get("away", []),
+                })
+
+            profiles = [
+                {
+                    "name": r["name"],
+                    "description": r["description"],
+                    "is_active": bool(r["is_active"]),
+                    "zones": json.loads(r["blocks_json"] or "{}"),
+                }
+                for r in conn.execute("SELECT name, description, blocks_json, is_active FROM schedule_profiles").fetchall()
+            ]
+            skills_export = {
+                r["skill_id"]: {
+                    "enabled": bool(r["enabled"]),
+                    "config": json.loads(r["config_json"] or "{}"),
+                }
+                for r in conn.execute("SELECT skill_id, enabled, config_json FROM skills_config").fetchall()
+            }
+            thermal = [dict(r) for r in conn.execute("SELECT * FROM zone_thermal_profiles").fetchall()]
+            cloud_row = conn.execute("SELECT * FROM tado_cloud_settings WHERE id = 1").fetchone()
+            cloud_settings = dict(cloud_row) if cloud_row else None
+        finally:
+            conn.close()
+
+        return {
+            "backup_version": 1,
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "server_version": __version__,
+            "zones": zones_rows,
+            "schedules": schedules_export,
+            "schedule_profiles": profiles,
+            "skills": skills_export,
+            "thermal_profiles": thermal,
+            "cloud_sync_settings": cloud_settings,
+        }
+
+    @app.post("/api/restore", tags=["Admin"])
+    async def restore_backup(
+        request: RestoreBackupRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Restore server configuration, schedules, profiles, skills, and zone settings from JSON backup."""
+        tado_api = get_tado_api()
+        if not tado_api or not getattr(tado_api, 'state_manager', None):
+            raise HTTPException(status_code=503, detail="API not initialized")
+
+        db_path = tado_api.state_manager.db_path
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        counts = {"zones": 0, "schedules": 0, "profiles": 0, "skills": 0, "thermal_profiles": 0}
+        try:
+            existing_zids = {int(r["zone_id"]) for r in conn.execute("SELECT zone_id FROM zones").fetchall()}
+            conn.execute("BEGIN IMMEDIATE")
+
+            for z in (request.zones or []):
+                zid = z.get("zone_id")
+                if zid is None or int(zid) not in existing_zids:
+                    continue
+                zid = int(zid)
+                conn.execute(
+                    """
+                    UPDATE zones SET
+                        window_open_time = COALESCE(?, window_open_time),
+                        window_rest_time = COALESCE(?, window_rest_time),
+                        presence_mode = COALESCE(?, presence_mode),
+                        guest_exempt = COALESCE(?, guest_exempt),
+                        unoccupied_temp = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE zone_id = ?
+                    """,
+                    (
+                        z.get("window_open_time"),
+                        z.get("window_rest_time"),
+                        z.get("presence_mode"),
+                        (1 if z["guest_exempt"] else 0) if "guest_exempt" in z else None,
+                        z.get("unoccupied_temp"),
+                        zid,
+                    ),
+                )
+                lim = z.get("limits")
+                if isinstance(lim, dict):
+                    conn.execute(
+                        """
+                        INSERT INTO zone_temperature_limits (zone_id, min_temp, max_temp, child_lock, updated_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(zone_id) DO UPDATE SET
+                            min_temp = excluded.min_temp, max_temp = excluded.max_temp,
+                            child_lock = excluded.child_lock, updated_at = CURRENT_TIMESTAMP
+                        """,
+                        (zid, lim.get("min_temp"), lim.get("max_temp"), 1 if lim.get("child_lock") else 0),
+                    )
+                ext = z.get("external_sensors")
+                if isinstance(ext, dict):
+                    conn.execute(
+                        """
+                        INSERT INTO zone_external_sensors (
+                            zone_id, ext_window_enabled, ext_window_sensor,
+                            window_open_delay_s, window_close_delay_s, window_max_timeout_m,
+                            ext_temp_enabled, ext_temp_sensor, temp_threshold_c,
+                            temp_cooldown_m, apply_offset_to_cloud, valve_control_mode, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(zone_id) DO UPDATE SET
+                            ext_window_enabled = excluded.ext_window_enabled,
+                            ext_window_sensor = excluded.ext_window_sensor,
+                            window_open_delay_s = excluded.window_open_delay_s,
+                            window_close_delay_s = excluded.window_close_delay_s,
+                            window_max_timeout_m = excluded.window_max_timeout_m,
+                            ext_temp_enabled = excluded.ext_temp_enabled,
+                            ext_temp_sensor = excluded.ext_temp_sensor,
+                            temp_threshold_c = excluded.temp_threshold_c,
+                            temp_cooldown_m = excluded.temp_cooldown_m,
+                            apply_offset_to_cloud = excluded.apply_offset_to_cloud,
+                            valve_control_mode = excluded.valve_control_mode,
+                            updated_at = CURRENT_TIMESTAMP
+                        """,
+                        (
+                            zid,
+                            1 if ext.get("ext_window_enabled") else 0,
+                            ext.get("ext_window_sensor"),
+                            int(ext.get("window_open_delay_s", 0)),
+                            int(ext.get("window_close_delay_s", 0)),
+                            int(ext.get("window_max_timeout_m", 30)),
+                            1 if ext.get("ext_temp_enabled") else 0,
+                            ext.get("ext_temp_sensor"),
+                            float(ext.get("temp_threshold_c", 0.5)),
+                            int(ext.get("temp_cooldown_m", 5)),
+                            1 if ext.get("apply_offset_to_cloud") else 0,
+                            ext.get("valve_control_mode") or "offset",
+                        ),
+                    )
+                counts["zones"] += 1
+
+            for sc in (request.schedules or []):
+                zid = sc.get("zone_id")
+                if zid is None or int(zid) not in existing_zids:
+                    continue
+                zid = int(zid)
+                conn.execute(
+                    """
+                    INSERT INTO zone_schedule_config (zone_id, enabled, away_schedule_enabled, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(zone_id) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        away_schedule_enabled = excluded.away_schedule_enabled,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (zid, 1 if sc.get("enabled") else 0, 1 if sc.get("away_schedule_enabled") else 0),
+                )
+                for stype, key in (("home", "home_blocks"), ("away", "away_blocks")):
+                    if key not in sc:
+                        continue
+                    conn.execute(
+                        "DELETE FROM local_schedules WHERE zone_id = ? AND COALESCE(schedule_type, 'home') = ?",
+                        (zid, stype),
+                    )
+                    for b in (sc.get(key) or []):
+                        conn.execute(
+                            "INSERT INTO local_schedules (zone_id, schedule_type, day_of_week, start_time, target_temperature) VALUES (?, ?, ?, ?, ?)",
+                            (zid, stype, int(b.get("day_of_week", -1)), str(b.get("start_time", "00:00")), float(b.get("target_temperature", 20.0))),
+                        )
+                counts["schedules"] += 1
+
+            for prof in (request.schedule_profiles or []):
+                name = str(prof.get("name") or "").strip()
+                if not name:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO schedule_profiles (name, description, blocks_json, is_active, updated_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(name) DO UPDATE SET
+                        description = excluded.description,
+                        blocks_json = excluded.blocks_json,
+                        is_active = excluded.is_active,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (name, prof.get("description"), json.dumps(prof.get("zones") or {}), 1 if prof.get("is_active") else 0),
+                )
+                counts["profiles"] += 1
+
+            for sid, scfg in (request.skills or {}).items():
+                if not isinstance(scfg, dict):
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO skills_config (skill_id, enabled, config_json, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(skill_id) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        config_json = excluded.config_json,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (str(sid), 1 if scfg.get("enabled") else 0, json.dumps(scfg.get("config") or {})),
+                )
+                counts["skills"] += 1
+
+            for tp in (request.thermal_profiles or []):
+                zid = tp.get("zone_id")
+                if zid is None or int(zid) not in existing_zids:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO zone_thermal_profiles (
+                        zone_id, heating_rate_c_per_hour, sample_count, last_learned_rate,
+                        cooling_rate_c_per_hour, cooling_sample_count, max_preheat_minutes, adaptive_enabled, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(zone_id) DO UPDATE SET
+                        heating_rate_c_per_hour = excluded.heating_rate_c_per_hour,
+                        sample_count = excluded.sample_count,
+                        last_learned_rate = excluded.last_learned_rate,
+                        cooling_rate_c_per_hour = excluded.cooling_rate_c_per_hour,
+                        cooling_sample_count = excluded.cooling_sample_count,
+                        max_preheat_minutes = excluded.max_preheat_minutes,
+                        adaptive_enabled = excluded.adaptive_enabled,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        int(zid),
+                        float(tp.get("heating_rate_c_per_hour", 1.5)),
+                        int(tp.get("sample_count", 0)),
+                        tp.get("last_learned_rate"),
+                        float(tp.get("cooling_rate_c_per_hour", 0.5)),
+                        int(tp.get("cooling_sample_count", 0)),
+                        int(tp.get("max_preheat_minutes", 120)),
+                        1 if tp.get("adaptive_enabled", True) else 0,
+                    ),
+                )
+                counts["thermal_profiles"] += 1
+
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=f"Restore failed: {e}")
+        finally:
+            conn.close()
+
+        tado_api.state_manager._load_zone_cache()
+        scheduler = getattr(tado_api, 'scheduler', None)
+        if scheduler and hasattr(scheduler, 'last_applied_block'):
+            scheduler.last_applied_block.clear()
+            if hasattr(scheduler, 'evaluate_all'):
+                await scheduler.evaluate_all(force=True)
+
+        return {"success": True, "restored": counts}
+
+    @app.get("/api/export/history", tags=["Admin"])
+    async def export_history(
+        format: str = "csv",
+        zone_id: Optional[int] = None,
+        hours: int = 24,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Export historical temperature/humidity/valve state records as CSV or JSON."""
+        import csv
+        import io
+        from datetime import timedelta
+
+        tado_api = get_tado_api()
+        if not tado_api or not getattr(tado_api, 'state_manager', None):
+            raise HTTPException(status_code=503, detail="API not initialized")
+
+        hours_clamped = max(1, min(8760, int(hours)))
+        cutoff = (datetime.now() - timedelta(hours=hours_clamped)).strftime("%Y%m%d%H%M%S")
+        conn = sqlite3.connect(tado_api.state_manager.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            params: List[Any] = [cutoff]
+            where_extra = ""
+            if zone_id is not None:
+                where_extra = " AND d.zone_id = ?"
+                params.append(int(zone_id))
+            rows = [dict(r) for r in conn.execute(
+                f"""
+                SELECT h.timestamp_bucket, d.zone_id, z.name as zone_name, h.device_id,
+                       d.serial_number, h.current_temperature, h.target_temperature,
+                       h.humidity, h.current_heating_cooling_state, h.target_heating_cooling_state,
+                       h.valve_position, h.window
+                FROM device_state_history h
+                JOIN devices d ON h.device_id = d.device_id
+                LEFT JOIN zones z ON d.zone_id = z.zone_id
+                WHERE h.timestamp_bucket >= ? {where_extra}
+                ORDER BY h.timestamp_bucket ASC
+                """,
+                params,
+            ).fetchall()]
+        finally:
+            conn.close()
+
+        fmt = (format or "csv").strip().lower()
+        if fmt == "json":
+            return {"count": len(rows), "hours": hours_clamped, "rows": rows}
+
+        buf = io.StringIO()
+        fieldnames = [
+            "timestamp_bucket", "zone_id", "zone_name", "device_id", "serial_number",
+            "current_temperature", "target_temperature", "humidity",
+            "current_heating_cooling_state", "target_heating_cooling_state",
+            "valve_position", "window",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+        return PlainTextResponse(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="tado_local_history_{hours_clamped}h.csv"'},
+        )
+
+    @app.get("/metrics", tags=["Admin"], include_in_schema=True)
+    async def prometheus_metrics():
+        """Expose Prometheus-compatible plain-text metrics for scraping."""
+        tado_api = get_tado_api()
+        if not tado_api or not getattr(tado_api, 'state_manager', None):
+            return PlainTextResponse("tado_local_up 0\n", media_type="text/plain; version=0.0.4; charset=utf-8")
+
+        def _esc(val: str) -> str:
+            return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+        lines = [
+            "# HELP tado_local_up Whether Tado Local server API is initialized",
+            "# TYPE tado_local_up gauge",
+            "tado_local_up 1",
+            "# HELP tado_local_bridge_connected Whether HomeKit bridge pairing is active",
+            "# TYPE tado_local_bridge_connected gauge",
+            f"tado_local_bridge_connected {1 if getattr(tado_api, 'pairing', None) else 0}",
+        ]
+        suppressed = getattr(tado_api, 'suppressed_writes', 0)
+        sup_val = int(suppressed) if isinstance(suppressed, (int, float)) and not isinstance(suppressed, bool) else 0
+        lines.extend([
+            "# HELP tado_local_suppressed_writes_total Redundant writes prevented by Action Guard",
+            "# TYPE tado_local_suppressed_writes_total counter",
+            f"tado_local_suppressed_writes_total {sup_val}",
+        ])
+
+        skills = getattr(tado_api, 'skills_manager', None)
+        if skills:
+            if hasattr(skills, 'get_away_status'):
+                aw = skills.get_away_status()
+                if isinstance(aw, dict):
+                    lines.extend([
+                        "# HELP tado_local_away_mode Whether Away mode is active (1=away)",
+                        "# TYPE tado_local_away_mode gauge",
+                        f"tado_local_away_mode {1 if aw.get('is_away') else 0}",
+                        "# HELP tado_local_guest_mode Whether Guest mode is active (1=on)",
+                        "# TYPE tado_local_guest_mode gauge",
+                        f"tado_local_guest_mode {1 if aw.get('guest_mode') else 0}",
+                    ])
+            if hasattr(skills, 'get_insights'):
+                ins = skills.get_insights()
+                if isinstance(ins, dict):
+                    lines.extend([
+                        "# HELP tado_local_health_score Composite 0-100 home health score",
+                        "# TYPE tado_local_health_score gauge",
+                        f"tado_local_health_score {ins.get('health_score', 100)}",
+                        "# HELP tado_local_active_insights_total Active actionable insights",
+                        "# TYPE tado_local_active_insights_total gauge",
+                        f"tado_local_active_insights_total {ins.get('total_active', 0)}",
+                    ])
+
+        lines.extend([
+            "# HELP tado_local_zone_current_temperature_celsius Current room temperature",
+            "# TYPE tado_local_zone_current_temperature_celsius gauge",
+            "# HELP tado_local_zone_target_temperature_celsius Target room temperature",
+            "# TYPE tado_local_zone_target_temperature_celsius gauge",
+            "# HELP tado_local_zone_humidity_percent Current relative humidity",
+            "# TYPE tado_local_zone_humidity_percent gauge",
+            "# HELP tado_local_zone_heating_active Heating active state (1=heating,0=idle)",
+            "# TYPE tado_local_zone_heating_active gauge",
+            "# HELP tado_local_zone_valve_opening_percent Estimated or reported valve opening percentage",
+            "# TYPE tado_local_zone_valve_opening_percent gauge",
+        ])
+
+        sm = tado_api.state_manager
+        for zid, zinfo in sorted(sm.zone_cache.items()):
+            zname = _esc(zinfo.get('name', f'Zone {zid}'))
+            lid = zinfo.get('leader_device_id')
+            st = sm.get_state_with_optimistic(lid) if lid else {}
+            if not isinstance(st, dict):
+                st = {}
+            labels = f'zone_id="{zid}",zone="{zname}"'
+            if st.get('current_temperature') is not None:
+                lines.append(f"tado_local_zone_current_temperature_celsius{{{labels}}} {float(st['current_temperature'])}")
+            if st.get('target_temperature') is not None:
+                lines.append(f"tado_local_zone_target_temperature_celsius{{{labels}}} {float(st['target_temperature'])}")
+            if st.get('humidity') is not None:
+                lines.append(f"tado_local_zone_humidity_percent{{{labels}}} {float(st['humidity'])}")
+            cur_h = st.get('current_heating_cooling_state') or 0
+            lines.append(f"tado_local_zone_heating_active{{{labels}}} {1 if cur_h == 1 else 0}")
+            vfields = _build_valve_fields(tado_api, zid, cur_h, st.get('current_temperature'), st.get('target_temperature'), st.get('valve_position'))
+            lines.append(f"tado_local_zone_valve_opening_percent{{{labels}}} {vfields['estimated_valve_position']}")
+
+        cloud = getattr(tado_api, 'cloud_api', None)
+        if cloud and getattr(cloud, 'rate_limit', None) and getattr(cloud.rate_limit, 'granted_calls', None):
+            lines.extend([
+                "# HELP tado_local_cloud_api_quota_limit Daily Tado Cloud API quota limit",
+                "# TYPE tado_local_cloud_api_quota_limit gauge",
+                f"tado_local_cloud_api_quota_limit {cloud.rate_limit.granted_calls}",
+                "# HELP tado_local_cloud_api_quota_remaining Remaining Tado Cloud API calls",
+                "# TYPE tado_local_cloud_api_quota_remaining gauge",
+                f"tado_local_cloud_api_quota_remaining {cloud.rate_limit.remaining_calls or 0}",
+            ])
+
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/purgehistory/info", tags=["Admin"])
     async def get_history_status(api_key: Optional[str] = Depends(get_api_key)):
