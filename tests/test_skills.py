@@ -1099,12 +1099,17 @@ class TestSkillsManager:
         conn = sqlite3.connect(skills_db)
         conn.execute("INSERT INTO zones (zone_id, name, leader_device_id, zone_type, radiator_watts) VALUES (1, 'Living Room', 10, 'HEATING', 2000)")
         conn.execute("INSERT INTO devices (device_id, serial_number, zone_id) VALUES (10, 'VA10', 1)")
-        # 2 hours of 100% valve opening today -> 2000W * 2h / 0.9 eff = ~4.44 kWh raw
+        # 2 hours of 100% valve opening today (sampled hourly <= max_gap 60m) -> 2000W * 2h / 0.9 eff = ~4.44 kWh raw
         t_start = (now - datetime.timedelta(hours=2)).strftime("%Y%m%d%H%M%S")
+        t_mid = (now - datetime.timedelta(hours=1)).strftime("%Y%m%d%H%M%S")
         t_end = now.strftime("%Y%m%d%H%M%S")
         conn.execute(
             "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state, valve_position) VALUES (10, ?, 1, 100)",
             (t_start,),
+        )
+        conn.execute(
+            "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state, valve_position) VALUES (10, ?, 1, 100)",
+            (t_mid,),
         )
         conn.execute(
             "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state, valve_position) VALUES (10, ?, 0, 0)",
