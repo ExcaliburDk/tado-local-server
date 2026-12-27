@@ -67,6 +67,7 @@ DEFAULT_SKILLS_META = {
             "is_away": False,
             "away_temp": 16.0,
             "resume_schedule_on_home": True,
+            "clear_overrides_on_presence_change": True,
         },
     },
     SKILL_EARLY_START: {
@@ -78,6 +79,7 @@ DEFAULT_SKILLS_META = {
             "lookahead_minutes": 30,
             "min_temp_deficit": 0.5,
             "adaptive_learning": True,
+            "weather_compensation_enabled": True,
             "default_max_preheat": 120,
             "preheat_buffer_minutes": 5,
         },
@@ -143,6 +145,10 @@ class SkillsManager:
         self.valve_exercise_batch_task: Optional[asyncio.Task] = None
         self._limit_enforce_cooldown: Dict[int, float] = {}
         self._heating_stats_cache: Optional[Tuple[float, Dict[int, Dict[str, Any]]]] = None
+        self._ext_window_delay_tasks: Dict[int, asyncio.Task] = {}
+        self._ext_window_states: Dict[int, bool] = {}
+        self._ext_temp_cooldown: Dict[int, float] = {}
+        self._open_meteo_last_attempt: float = 0.0
 
         self._ensure_default_skills()
 
@@ -155,6 +161,24 @@ class SkillsManager:
                 min_temp REAL,
                 max_temp REAL,
                 child_lock BOOLEAN NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS zone_external_sensors (
+                zone_id INTEGER PRIMARY KEY,
+                ext_window_enabled BOOLEAN NOT NULL DEFAULT 0,
+                ext_window_sensor TEXT,
+                window_open_delay_s INTEGER NOT NULL DEFAULT 0,
+                window_close_delay_s INTEGER NOT NULL DEFAULT 0,
+                window_max_timeout_m INTEGER NOT NULL DEFAULT 30,
+                ext_temp_enabled BOOLEAN NOT NULL DEFAULT 0,
+                ext_temp_sensor TEXT,
+                temp_threshold_c REAL NOT NULL DEFAULT 0.5,
+                temp_cooldown_m INTEGER NOT NULL DEFAULT 5,
+                apply_offset_to_cloud BOOLEAN NOT NULL DEFAULT 0,
+                local_temp_offset REAL,
+                last_offset_applied_at TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -579,6 +603,11 @@ class SkillsManager:
             return self.get_away_status()
 
         self.update_skill_config(SKILL_AWAY_MODE, {"is_away": is_away, "away_temp": temp})
+        new_presence = "away" if is_away else "home"
+        if bool(config.get("clear_overrides_on_presence_change", True)):
+            scheduler = getattr(self.api, "scheduler", None) if self.api else None
+            if scheduler and hasattr(scheduler, "clear_overrides_for_presence_change"):
+                scheduler.clear_overrides_for_presence_change(new_presence)
         await self._apply_or_restore_setback_mode(is_away, temp, self.away_saved_states, "AwayMode")
 
         if self.api and hasattr(self.api, "broadcast_event"):
@@ -1152,9 +1181,16 @@ class SkillsManager:
             }
 
         profile = self.get_zone_thermal_profile(zone_id)
+        weather_comp = bool(config.get("weather_compensation_enabled", True))
+        weather = self.get_weather_status() if weather_comp else {}
+        outdoor_temp = weather.get("outdoor_temp") if isinstance(weather, dict) else None
+        weather_factor = 1.0
+        if weather_comp and outdoor_temp is not None and outdoor_temp < 10.0:
+            weather_factor = round(min(1.5, 1.0 + (10.0 - float(outdoor_temp)) * 0.02), 2)
+
         if global_adaptive and profile["adaptive_enabled"] and profile["sample_count"] > 0:
             rate = max(0.2, float(profile["heating_rate_c_per_hour"]))
-            raw_minutes = math.ceil((deficit / rate) * 60.0) + buffer_minutes
+            raw_minutes = math.ceil((deficit / rate) * 60.0 * weather_factor) + buffer_minutes
             max_cap = int(profile.get("max_preheat_minutes", config.get("default_max_preheat", 120)))
             effective_lookahead = max(10, min(max_cap, raw_minutes))
             return {
@@ -1163,15 +1199,20 @@ class SkillsManager:
                 "deficit": round(deficit, 2),
                 "heating_rate_c_per_hour": rate,
                 "sample_count": profile["sample_count"],
+                "weather_factor": weather_factor,
+                "outdoor_temp": outdoor_temp,
                 "mode": "adaptive",
             }
 
+        comp_fixed = int(round(fallback_lookahead * weather_factor))
         return {
             "should_preheat": True,
-            "lookahead_minutes": fallback_lookahead,
+            "lookahead_minutes": comp_fixed,
             "deficit": round(deficit, 2),
             "heating_rate_c_per_hour": profile["heating_rate_c_per_hour"],
             "sample_count": profile["sample_count"],
+            "weather_factor": weather_factor,
+            "outdoor_temp": outdoor_temp,
             "mode": "fixed",
         }
 
@@ -1353,6 +1394,36 @@ class SkillsManager:
             latitude=float(lat),
             longitude=float(lon),
         )
+
+    async def maybe_refresh_open_meteo(
+        self, max_age_minutes: int = 60, now: Optional[datetime.datetime] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Auto-refresh Open-Meteo weather in background when stale (hourly)."""
+        st = self.get_weather_status()
+        if st.get("weather_source") != "open_meteo":
+            return None
+        if st.get("latitude") is None or st.get("longitude") is None:
+            return None
+        now_ts = time.time()
+        if now is None and (now_ts - self._open_meteo_last_attempt) < 300:
+            return None
+
+        updated_str = st.get("outdoor_updated_at")
+        now_dt = now or datetime.datetime.now()
+        if updated_str:
+            try:
+                upd_dt = datetime.datetime.fromisoformat(updated_str)
+                if (now_dt - upd_dt).total_seconds() < max_age_minutes * 60:
+                    return None
+            except ValueError:
+                pass
+
+        self._open_meteo_last_attempt = now_ts
+        try:
+            return await self.fetch_open_meteo_weather()
+        except Exception as e:
+            logger.debug(f"[Weather] Background Open-Meteo refresh failed: {e}")
+            return None
 
     def evaluate_zone_air_comfort(
         self,
@@ -1586,12 +1657,40 @@ class SkillsManager:
                     "battery_level": battery_level,
                 })
 
+        # Check heating dynamics (overshoot & short-cycling over last 7 days)
+        dynamics = self.analyze_heating_dynamics(days=7)
+        for zid, dyn in dynamics.items():
+            zinfo = self.api.state_manager.zone_cache.get(zid, {})
+            zname = zinfo.get("name", f"Zone {zid}")
+            if dyn["overshoot_events"] >= 3 and dyn["max_overshoot_c"] >= 1.2:
+                anomalies.append({
+                    "zone_id": zid,
+                    "zone_name": zname,
+                    "max_overshoot_c": dyn["max_overshoot_c"],
+                    "overshoot_events": dyn["overshoot_events"],
+                    "issue": (
+                        f"Frequent temperature overshoot (+{dyn['max_overshoot_c']:.1f}°C above "
+                        f"target across {dyn['overshoot_events']} runs)."
+                    ),
+                })
+            if dyn["short_cycles"] >= 6:
+                anomalies.append({
+                    "zone_id": zid,
+                    "zone_name": zname,
+                    "short_cycles": dyn["short_cycles"],
+                    "issue": (
+                        f"Frequent heating short-cycling ({dyn['short_cycles']} cycles < 15m "
+                        "in 7d) — check flow temperature or valve balance."
+                    ),
+                })
+
         status = "warning" if anomalies else "ok"
         return {
             "status": status,
             "enabled": True,
             "anomalies": anomalies,
             "low_batteries": low_batteries,
+            "heating_dynamics": dynamics,
             "total_issues": len(anomalies),
         }
 
@@ -2214,10 +2313,112 @@ class SkillsManager:
             self._heating_stats_cache = (now_ts, results)
         return results
 
+    def analyze_heating_dynamics(
+        self, days: int = 7, now: Optional[datetime.datetime] = None
+    ) -> Dict[int, Dict[str, Any]]:
+        """Analyze overshoot and short-cycling (<15m runs) from device_state_history."""
+        now_dt = now or datetime.datetime.now()
+        cutoff = (now_dt - datetime.timedelta(days=int(days))).strftime("%Y%m%d%H%M%S")
+        dev_to_zones: Dict[int, List[int]] = {}
+        if self.api and getattr(self.api, "state_manager", None):
+            for zid, zinfo in self.api.state_manager.zone_cache.items():
+                ztype = (zinfo.get("zone_type") or "HEATING").upper()
+                lid = zinfo.get("leader_device_id")
+                if ztype == "HEATING" and lid:
+                    dev_to_zones.setdefault(lid, []).append(zid)
+
+        conn = self._get_connection()
+        results: Dict[int, Dict[str, Any]] = {}
+        try:
+            if not dev_to_zones:
+                for r in conn.execute(
+                    "SELECT zone_id, leader_device_id FROM zones "
+                    "WHERE leader_device_id IS NOT NULL"
+                ).fetchall():
+                    dev_to_zones.setdefault(int(r["leader_device_id"]), []).append(int(r["zone_id"]))
+            if not dev_to_zones:
+                return results
+            placeholders = ",".join("?" for _ in dev_to_zones)
+            rows = conn.execute(
+                f"""
+                SELECT device_id, timestamp_bucket, current_temperature,
+                       target_temperature, current_heating_cooling_state
+                FROM device_state_history
+                WHERE device_id IN ({placeholders})
+                  AND timestamp_bucket >= ?
+                ORDER BY device_id ASC, timestamp_bucket ASC
+                """,
+                (*dev_to_zones.keys(), cutoff),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return results
+        finally:
+            conn.close()
+
+        per_dev: Dict[int, List[sqlite3.Row]] = {}
+        for r in rows:
+            per_dev.setdefault(int(r["device_id"]), []).append(r)
+
+        for did, samples in per_dev.items():
+            max_over = 0.0
+            overshoot_events = 0
+            in_overshoot = False
+            short_cycles = 0
+            total_cycles = 0
+            heat_start_dt: Optional[datetime.datetime] = None
+            last_heat_dt: Optional[datetime.datetime] = None
+
+            for s in samples:
+                try:
+                    dt = datetime.datetime.strptime(s["timestamp_bucket"][:14], "%Y%m%d%H%M%S")
+                except (ValueError, TypeError):
+                    continue
+                cur_t = s["current_temperature"]
+                tgt_t = s["target_temperature"]
+                st = s["current_heating_cooling_state"]
+
+                if st == 1:
+                    if heat_start_dt is None:
+                        heat_start_dt = dt
+                        total_cycles += 1
+                    last_heat_dt = dt
+                elif st == 0 and heat_start_dt is not None:
+                    dur_min = (dt - heat_start_dt).total_seconds() / 60.0
+                    if 0.5 <= dur_min < 15.0:
+                        short_cycles += 1
+                    heat_start_dt = None
+
+                # Overshoot check while heating or within 30m after heating stopped
+                recent_heat = st == 1 or (
+                    last_heat_dt is not None and (dt - last_heat_dt).total_seconds() <= 1800
+                )
+                if recent_heat and cur_t is not None and tgt_t is not None and 5.0 <= tgt_t <= 30.0:
+                    diff = float(cur_t) - float(tgt_t)
+                    if diff > max_over:
+                        max_over = diff
+                    if diff >= 0.8:
+                        if not in_overshoot:
+                            overshoot_events += 1
+                            in_overshoot = True
+                    else:
+                        in_overshoot = False
+                else:
+                    in_overshoot = False
+
+            for zid in dev_to_zones.get(did, []):
+                results[zid] = {
+                    "max_overshoot_c": round(max_over, 2),
+                    "overshoot_events": overshoot_events,
+                    "short_cycles": short_cycles,
+                    "total_cycles": total_cycles,
+                }
+        return results
+
     def get_hydraulic_balance_report(self) -> Dict[str, Any]:
         """Compare learned heating speeds across rooms to identify hydraulic imbalances."""
         profiles = self.get_all_thermal_profiles()
         heating_stats = self.get_all_heating_stats()
+        dynamics = self.analyze_heating_dynamics(days=7)
 
         zones_map: Dict[int, Dict[str, Any]] = {}
         if self.api and getattr(self.api, "state_manager", None):
@@ -2243,6 +2444,7 @@ class SkillsManager:
             rate = float(prof.get("heating_rate_c_per_hour", 1.5))
             samples = int(prof.get("sample_count", 0))
             stats = heating_stats.get(zid, {})
+            dyn = dynamics.get(zid, {})
             if samples > 0:
                 calibrated_rates.append(rate)
             raw_entries.append({
@@ -2252,6 +2454,10 @@ class SkillsManager:
                 "minutes_per_degree": prof.get("minutes_per_degree", round(60.0 / max(0.2, rate), 1)),
                 "sample_count": samples,
                 "week_heating_minutes": int(stats.get("week_minutes", 0)),
+                "max_overshoot_c": dyn.get("max_overshoot_c", 0.0),
+                "overshoot_events": dyn.get("overshoot_events", 0),
+                "short_cycles": dyn.get("short_cycles", 0),
+                "total_cycles": dyn.get("total_cycles", 0),
             })
 
         median_rate = round(float(statistics.median(calibrated_rates)), 2) if calibrated_rates else 1.5
@@ -2308,4 +2514,292 @@ class SkillsManager:
                 "insufficient_data": uncal_cnt,
             },
             "zones": raw_entries,
+        }
+
+    # -------------------------------------------------------------------------
+    # Optional External Sensors (Opt-in per zone: disabled by default)
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _default_ext_config(zone_id: int) -> Dict[str, Any]:
+        return {
+            "zone_id": zone_id,
+            "ext_window_enabled": False,
+            "ext_window_sensor": None,
+            "window_open_delay_s": 0,
+            "window_close_delay_s": 0,
+            "window_max_timeout_m": 30,
+            "ext_temp_enabled": False,
+            "ext_temp_sensor": None,
+            "temp_threshold_c": 0.5,
+            "temp_cooldown_m": 5,
+            "apply_offset_to_cloud": False,
+            "local_temp_offset": None,
+            "last_offset_applied_at": None,
+        }
+
+    def get_zone_external_config(self, zone_id: int) -> Dict[str, Any]:
+        """Return opt-in external sensor config (disabled by default) for a zone."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM zone_external_sensors WHERE zone_id = ?", (zone_id,)
+            ).fetchone()
+            if not row:
+                return self._default_ext_config(zone_id)
+            return {
+                "zone_id": int(row["zone_id"]),
+                "ext_window_enabled": bool(row["ext_window_enabled"]),
+                "ext_window_sensor": row["ext_window_sensor"],
+                "window_open_delay_s": int(row["window_open_delay_s"] or 0),
+                "window_close_delay_s": int(row["window_close_delay_s"] or 0),
+                "window_max_timeout_m": int(row["window_max_timeout_m"] or 30),
+                "ext_temp_enabled": bool(row["ext_temp_enabled"]),
+                "ext_temp_sensor": row["ext_temp_sensor"],
+                "temp_threshold_c": float(row["temp_threshold_c"] if row["temp_threshold_c"] is not None else 0.5),
+                "temp_cooldown_m": int(row["temp_cooldown_m"] if row["temp_cooldown_m"] is not None else 5),
+                "apply_offset_to_cloud": bool(row["apply_offset_to_cloud"]),
+                "local_temp_offset": float(row["local_temp_offset"]) if row["local_temp_offset"] is not None else None,
+                "last_offset_applied_at": row["last_offset_applied_at"],
+            }
+        finally:
+            conn.close()
+
+    def get_all_zone_external_configs(self) -> Dict[int, Dict[str, Any]]:
+        """Return all configured zone external sensor settings."""
+        conn = self._get_connection()
+        out: Dict[int, Dict[str, Any]] = {}
+        try:
+            for row in conn.execute("SELECT zone_id FROM zone_external_sensors").fetchall():
+                zid = int(row["zone_id"])
+                out[zid] = self.get_zone_external_config(zid)
+        finally:
+            conn.close()
+        return out
+
+    def set_zone_external_config(
+        self,
+        zone_id: int,
+        ext_window_enabled: Optional[bool] = None,
+        ext_window_sensor: Optional[str] = None,
+        window_open_delay_s: Optional[int] = None,
+        window_close_delay_s: Optional[int] = None,
+        window_max_timeout_m: Optional[int] = None,
+        ext_temp_enabled: Optional[bool] = None,
+        ext_temp_sensor: Optional[str] = None,
+        temp_threshold_c: Optional[float] = None,
+        temp_cooldown_m: Optional[int] = None,
+        apply_offset_to_cloud: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Update opt-in external window contact and external temp sensor options."""
+        cur_cfg = self.get_zone_external_config(zone_id)
+        if ext_window_enabled is not None:
+            cur_cfg["ext_window_enabled"] = bool(ext_window_enabled)
+        if ext_window_sensor is not None:
+            cur_cfg["ext_window_sensor"] = ext_window_sensor.strip() or None
+        if window_open_delay_s is not None:
+            cur_cfg["window_open_delay_s"] = max(0, min(300, int(window_open_delay_s)))
+        if window_close_delay_s is not None:
+            cur_cfg["window_close_delay_s"] = max(0, min(300, int(window_close_delay_s)))
+        if window_max_timeout_m is not None:
+            cur_cfg["window_max_timeout_m"] = max(5, min(240, int(window_max_timeout_m)))
+        if ext_temp_enabled is not None:
+            cur_cfg["ext_temp_enabled"] = bool(ext_temp_enabled)
+        if ext_temp_sensor is not None:
+            cur_cfg["ext_temp_sensor"] = ext_temp_sensor.strip() or None
+        if temp_threshold_c is not None:
+            cur_cfg["temp_threshold_c"] = max(0.1, min(5.0, float(temp_threshold_c)))
+        if temp_cooldown_m is not None:
+            cur_cfg["temp_cooldown_m"] = max(0, min(1440, int(temp_cooldown_m)))
+        if apply_offset_to_cloud is not None:
+            cur_cfg["apply_offset_to_cloud"] = bool(apply_offset_to_cloud)
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_external_sensors (
+                    zone_id, ext_window_enabled, ext_window_sensor,
+                    window_open_delay_s, window_close_delay_s, window_max_timeout_m,
+                    ext_temp_enabled, ext_temp_sensor, temp_threshold_c,
+                    temp_cooldown_m, apply_offset_to_cloud, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    ext_window_enabled = excluded.ext_window_enabled,
+                    ext_window_sensor = excluded.ext_window_sensor,
+                    window_open_delay_s = excluded.window_open_delay_s,
+                    window_close_delay_s = excluded.window_close_delay_s,
+                    window_max_timeout_m = excluded.window_max_timeout_m,
+                    ext_temp_enabled = excluded.ext_temp_enabled,
+                    ext_temp_sensor = excluded.ext_temp_sensor,
+                    temp_threshold_c = excluded.temp_threshold_c,
+                    temp_cooldown_m = excluded.temp_cooldown_m,
+                    apply_offset_to_cloud = excluded.apply_offset_to_cloud,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    zone_id,
+                    1 if cur_cfg["ext_window_enabled"] else 0,
+                    cur_cfg["ext_window_sensor"],
+                    cur_cfg["window_open_delay_s"],
+                    cur_cfg["window_close_delay_s"],
+                    cur_cfg["window_max_timeout_m"],
+                    1 if cur_cfg["ext_temp_enabled"] else 0,
+                    cur_cfg["ext_temp_sensor"],
+                    cur_cfg["temp_threshold_c"],
+                    cur_cfg["temp_cooldown_m"],
+                    1 if cur_cfg["apply_offset_to_cloud"] else 0,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_zone_external_config(zone_id)
+
+    async def handle_external_window_event(
+        self,
+        zone_id: int,
+        is_open: bool,
+        sensor_name: Optional[str] = None,
+        skip_delay: bool = False,
+    ) -> Dict[str, Any]:
+        """Handle opt-in external window/door contact sensor transition for a zone."""
+        cfg = self.get_zone_external_config(zone_id)
+        if not cfg["ext_window_enabled"]:
+            return {"handled": False, "reason": "external_window_disabled", "zone_id": zone_id}
+
+        self._ext_window_states[zone_id] = bool(is_open)
+        prior_task = self._ext_window_delay_tasks.pop(zone_id, None)
+        if prior_task and not prior_task.done():
+            prior_task.cancel()
+
+        zinfo = (
+            self.api.state_manager.zone_cache.get(zone_id, {})
+            if (self.api and getattr(self.api, "state_manager", None))
+            else {}
+        )
+        device_id = zinfo.get("leader_device_id")
+        device_info = {
+            "zone_id": zone_id,
+            "zone_name": zinfo.get("name", f"Zone {zone_id}"),
+            "window_open_time": cfg["window_max_timeout_m"],
+        }
+
+        async def _apply_window(target_open: bool, delay_s: int):
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                if self._ext_window_states.get(zone_id) != target_open:
+                    return
+                if target_open and zone_id not in self.window_saved_states:
+                    await self.trigger_open_window(zone_id, device_id or 0, device_info)
+                elif not target_open and zone_id in self.window_saved_states:
+                    await self.restore_open_window(zone_id)
+            except asyncio.CancelledError:
+                pass
+
+        delay = 0 if skip_delay else (cfg["window_open_delay_s"] if is_open else cfg["window_close_delay_s"])
+        if delay > 0:
+            self._ext_window_delay_tasks[zone_id] = asyncio.create_task(_apply_window(bool(is_open), delay))
+            return {
+                "handled": True,
+                "scheduled": True,
+                "delay_seconds": delay,
+                "is_open": bool(is_open),
+                "sensor": sensor_name or cfg["ext_window_sensor"],
+            }
+
+        await _apply_window(bool(is_open), 0)
+        return {
+            "handled": True,
+            "scheduled": False,
+            "is_open": bool(is_open),
+            "open_window_active": zone_id in self.window_saved_states,
+            "sensor": sensor_name or cfg["ext_window_sensor"],
+        }
+
+    async def handle_external_temperature_reading(
+        self,
+        zone_id: int,
+        external_temp: float,
+        sensor_name: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Compute (and optionally push to Tado Cloud) TRV offset from an opt-in room sensor."""
+        cfg = self.get_zone_external_config(zone_id)
+        if not cfg["ext_temp_enabled"]:
+            return {"handled": False, "reason": "external_temp_disabled", "zone_id": zone_id}
+        if zone_id in self.window_saved_states:
+            return {"handled": False, "reason": "window_open", "zone_id": zone_id}
+
+        ts = now_ts if now_ts is not None else time.time()
+        cooldown_s = cfg["temp_cooldown_m"] * 60
+        last_ts = self._ext_temp_cooldown.get(zone_id, 0.0)
+        if cooldown_s > 0 and (ts - last_ts) < cooldown_s:
+            return {"handled": False, "reason": "cooldown_active", "zone_id": zone_id}
+
+        zinfo = (
+            self.api.state_manager.zone_cache.get(zone_id, {})
+            if (self.api and getattr(self.api, "state_manager", None))
+            else {}
+        )
+        lid = zinfo.get("leader_device_id")
+        cur_state = self.api.state_manager.get_current_state(lid) if (lid and self.api) else {}
+        trv_temp = cur_state.get("current_temperature")
+        if trv_temp is None:
+            return {"handled": False, "reason": "trv_temp_unavailable", "zone_id": zone_id}
+
+        raw_diff = float(external_temp) - float(trv_temp)
+        prev_offset = cfg["local_temp_offset"] or 0.0
+        if cfg["apply_offset_to_cloud"]:
+            new_offset = round(max(-10.0, min(10.0, prev_offset + raw_diff)), 1)
+            change_mag = abs(raw_diff)
+        else:
+            new_offset = round(max(-10.0, min(10.0, raw_diff)), 1)
+            change_mag = abs(new_offset - prev_offset) if cfg["local_temp_offset"] is not None else abs(raw_diff)
+        if change_mag < cfg["temp_threshold_c"]:
+            return {
+                "handled": False,
+                "reason": "below_threshold",
+                "diff_c": round(raw_diff, 2),
+                "threshold_c": cfg["temp_threshold_c"],
+            }
+
+        self._ext_temp_cooldown[zone_id] = ts
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                UPDATE zone_external_sensors
+                SET local_temp_offset = ?, last_offset_applied_at = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE zone_id = ?
+                """,
+                (new_offset, now_iso, zone_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        cloud_written = False
+        if cfg["apply_offset_to_cloud"] and self.api and getattr(self.api, "cloud_api", None):
+            cloud_api = self.api.cloud_api
+            if cloud_api.is_authenticated():
+                for dev_info in getattr(self.api.state_manager, "device_info_cache", {}).values():
+                    if dev_info.get("zone_id") == zone_id and dev_info.get("serial_number"):
+                        ok = await cloud_api.set_device_temperature_offset(
+                            dev_info["serial_number"], new_offset
+                        )
+                        if ok:
+                            cloud_written = True
+
+        return {
+            "handled": True,
+            "zone_id": zone_id,
+            "external_temp": float(external_temp),
+            "trv_temp": float(trv_temp),
+            "recommended_offset": new_offset,
+            "cloud_written": cloud_written,
+            "sensor": sensor_name or cfg["ext_temp_sensor"],
         }

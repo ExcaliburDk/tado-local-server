@@ -951,7 +951,7 @@
                 <div class="brand-wrap">
                     <div class="brand-title-row">
                         <span class="brand-title" id="home-name">Tado Local</span>
-                        <span class="version-pill" id="version-badge">v2.2.1</span>
+                        <span class="version-pill" id="version-badge">v2.3.0</span>
                         <button id="demo-mode-badge" class="version-pill" style="display:none; background:var(--m3-secondary-container); color:var(--m3-on-secondary-container); border:none; cursor:pointer;" onclick="exitDemoMode()" title="Click to exit Test Mode and return to Bridge Setup">🧪 Test Mode · Exit</button>
                     </div>
                     <div class="brand-sub" id="header-sub">Loading rooms &amp; status…</div>
@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.2.1</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.3.0</span>
             </div>
         </footer>
     </div>
@@ -1154,7 +1154,7 @@
                 if (p === '/setup/status') return jsonResp({ status: 'ready', message: 'Test Mode Active', logs: [] });
                 if (p === '/status') {
                     return jsonResp({
-                        version: '2.2.1-test',
+                        version: '2.3.0-test',
                         cloud_api: {
                             authenticated: true,
                             authentication_required: false,
@@ -2192,7 +2192,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.2.1', 'Menu & System Controls', () => openMenuSheet());
+            openSheet('menu', 'Tado Local v2.3.0', 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = `
                 ${isDemoMode ? `
@@ -3005,6 +3005,53 @@
                             </div>
                         </div>
                     ` : ''}
+
+                    <details class="sheet-section" ${(zone.external_sensors && (zone.external_sensors.ext_window_enabled || zone.external_sensors.ext_temp_enabled)) ? 'open' : ''}>
+                        <summary style="cursor:pointer; font-weight:700;">🔌 Optional External Sensors (Off by default)</summary>
+                        <div style="margin-top:10px; display:flex; flex-direction:column; gap:10px;">
+                            <div class="sheet-row">
+                                <div>
+                                    <div>External Window Contact</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Pause heating from HA door/window contact with delay.</div>
+                                </div>
+                                <label class="m3-switch">
+                                    <input type="checkbox" id="ext-win-en" ${(zone.external_sensors && zone.external_sensors.ext_window_enabled) ? 'checked' : ''} onchange="saveRoomExternalConfig(${zone.zone_id})">
+                                    <span class="m3-switch-track"></span>
+                                </label>
+                            </div>
+                            <div class="sheet-row" style="font-size:12px;">
+                                <span>Open / Close delay</span>
+                                <div style="display:flex; gap:6px;">
+                                    <select id="ext-win-open-d" class="m3-select m3-input-sm" onchange="saveRoomExternalConfig(${zone.zone_id})">
+                                        ${[0,15,30,60,120].map(s => `<option value="${s}" ${((zone.external_sensors && zone.external_sensors.window_open_delay_s) || 0)===s?'selected':''}>Open ${s}s</option>`).join('')}
+                                    </select>
+                                    <select id="ext-win-close-d" class="m3-select m3-input-sm" onchange="saveRoomExternalConfig(${zone.zone_id})">
+                                        ${[0,15,30,60].map(s => `<option value="${s}" ${((zone.external_sensors && zone.external_sensors.window_close_delay_s) || 0)===s?'selected':''}>Close ${s}s</option>`).join('')}
+                                    </select>
+                                </div>
+                            </div>
+                            <hr style="border:none;border-top:1px solid var(--m3-outline-variant);margin:2px 0;">
+                            <div class="sheet-row">
+                                <div>
+                                    <div>External Room Temp Calibration</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Compute TRV offset from an external room thermometer${(zone.external_sensors && zone.external_sensors.local_temp_offset !== null && zone.external_sensors.local_temp_offset !== undefined) ? ` (last offset: ${zone.external_sensors.local_temp_offset > 0 ? '+' : ''}${zone.external_sensors.local_temp_offset}°C)` : ''}.</div>
+                                </div>
+                                <label class="m3-switch">
+                                    <input type="checkbox" id="ext-temp-en" ${(zone.external_sensors && zone.external_sensors.ext_temp_enabled) ? 'checked' : ''} onchange="saveRoomExternalConfig(${zone.zone_id})">
+                                    <span class="m3-switch-track"></span>
+                                </label>
+                            </div>
+                            <div class="sheet-row" style="font-size:12px;">
+                                <span>Offset threshold &amp; Cloud write</span>
+                                <div style="display:flex; gap:8px; align-items:center;">
+                                    <select id="ext-temp-thr" class="m3-select m3-input-sm" onchange="saveRoomExternalConfig(${zone.zone_id})">
+                                        ${[0.3,0.5,1.0].map(t => `<option value="${t}" ${Math.abs(((zone.external_sensors && zone.external_sensors.temp_threshold_c) || 0.5)-t)<0.05?'selected':''}>${t}°C</option>`).join('')}
+                                    </select>
+                                    <label><input type="checkbox" id="ext-temp-cloud" ${(zone.external_sensors && zone.external_sensors.apply_offset_to_cloud) ? 'checked' : ''} onchange="saveRoomExternalConfig(${zone.zone_id})"> Write TRV</label>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
                 `;
             } else {
                 const hs = zone.heating_stats || { today_minutes: 0, last_24h_minutes: 0, week_minutes: 0 };
@@ -3150,12 +3197,33 @@
                         const cfg = s.config || {};
                         extra = `
                             <div class="sheet-row">
+                                <span>Weather-Compensated Preheat</span>
+                                <label class="m3-switch">
+                                    <input type="checkbox" ${cfg.weather_compensation_enabled !== false ? 'checked' : ''} onchange="updateSkillConfigParam('${k}', 'weather_compensation_enabled', this.checked)">
+                                    <span class="m3-switch-track"></span>
+                                </label>
+                            </div>
+                            <div class="sheet-row">
                                 <span>Default Max Preheat Cap</span>
                                 <select class="m3-select m3-input-sm" onchange="updateSkillConfigParam('${k}', 'default_max_preheat', parseInt(this.value, 10))">
                                     ${[60,90,120,180,240,300,360].map(m => `<option value="${m}" ${(cfg.default_max_preheat || 120)===m?'selected':''}>${m} min</option>`).join('')}
                                 </select>
                             </div>
                             <button class="m3-btn-outlined" onclick="openEarlyStartGuideSheet()">Inspect All Room Speeds →</button>
+                        `;
+                    } else if (k === 'away_mode') {
+                        const cfg = s.config || {};
+                        extra = `
+                            <div class="sheet-row">
+                                <div>
+                                    <div>Presence-Aware Overrides</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Auto-clear manual/boost holds when switching Home ↔ Away.</div>
+                                </div>
+                                <label class="m3-switch">
+                                    <input type="checkbox" ${cfg.clear_overrides_on_presence_change !== false ? 'checked' : ''} onchange="updateSkillConfigParam('${k}', 'clear_overrides_on_presence_change', this.checked)">
+                                    <span class="m3-switch-track"></span>
+                                </label>
+                            </div>
                         `;
                     } else if (k === 'valve_exercise') {
                         const anyActive = !!valveRes.any_active;
@@ -3202,6 +3270,7 @@
                                 <button class="m3-btn-outlined" style="padding:5px 10px;font-size:12px;" onclick="saveOutdoorWeatherManual()">Save Outdoor</button>
                                 <button class="m3-btn-tonal" style="padding:5px 10px;font-size:12px;" onclick="openWeatherSetupPrompt()">🌐 Open-Meteo</button>
                             </div>
+                            ${cfg.weather_source === 'open_meteo' ? `<div style="font-size:11px;color:var(--m3-on-surface-variant);">🌐 Auto-updates hourly from Open-Meteo (${cfg.latitude ?? '--'}, ${cfg.longitude ?? '--'}).</div>` : ''}
                         `;
                     } else if (k === 'care_protect') {
                         const anomalies = diagRes.anomalies || [];
@@ -3934,7 +4003,7 @@
                                         <div style="height:100%; width:${pctW}%; background:${z.status==='fast_flow'?'var(--m3-heating)':(z.status==='slow_flow'?'var(--m3-danger)':'var(--m3-local)')}; border-radius:99px;"></div>
                                         <div title="House median" style="position:absolute; top:0; bottom:0; left:${medW}%; width:2px; background:var(--m3-on-surface);"></div>
                                     </div>
-                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${z.heating_rate_c_per_hour} °C/h (${diffStr}) · ${z.sample_count} samples</div>
+                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${z.heating_rate_c_per_hour} °C/h (${diffStr}) · ${z.sample_count} samples${(z.max_overshoot_c >= 0.8 || z.short_cycles > 0) ? ` · Overshoot +${z.max_overshoot_c || 0}° · Short cycles: ${z.short_cycles || 0}` : ''}</div>
                                     <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${escapeHtml(z.recommendation || '')}</div>
                                 </div>
                             `;
@@ -3985,6 +4054,26 @@
                 await loadZones();
                 showSuccess('Fetched live outdoor weather via Open-Meteo');
                 if (activeSheetType === 'skills') await openSkillsSheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function saveRoomExternalConfig(zoneId) {
+            try {
+                const res = await fetch(`/zones/${zoneId}/external/config`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ext_window_enabled: !!document.getElementById('ext-win-en')?.checked,
+                        window_open_delay_s: parseInt(document.getElementById('ext-win-open-d')?.value || '0', 10),
+                        window_close_delay_s: parseInt(document.getElementById('ext-win-close-d')?.value || '0', 10),
+                        ext_temp_enabled: !!document.getElementById('ext-temp-en')?.checked,
+                        temp_threshold_c: parseFloat(document.getElementById('ext-temp-thr')?.value || '0.5'),
+                        apply_offset_to_cloud: !!document.getElementById('ext-temp-cloud')?.checked
+                    })
+                });
+                if (!res.ok) throw new Error('Could not save external sensor options');
+                await loadZones();
+                showSuccess('External sensor options updated');
             } catch (e) { showError(e.message); }
         }
 

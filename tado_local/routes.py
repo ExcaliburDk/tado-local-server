@@ -168,6 +168,31 @@ class ZoneBoostRequest(BaseModel):
     until_next_block: bool = False
     permanent: bool = False
     heating_mode: int = Field(default=1, ge=1, le=2)
+    presence_aware: Optional[bool] = None
+
+
+class ExternalSensorsConfigRequest(BaseModel):
+    ext_window_enabled: Optional[bool] = None
+    ext_window_sensor: Optional[str] = None
+    window_open_delay_s: Optional[int] = Field(default=None, ge=0, le=300)
+    window_close_delay_s: Optional[int] = Field(default=None, ge=0, le=300)
+    window_max_timeout_m: Optional[int] = Field(default=None, ge=5, le=240)
+    ext_temp_enabled: Optional[bool] = None
+    ext_temp_sensor: Optional[str] = None
+    temp_threshold_c: Optional[float] = Field(default=None, ge=0.1, le=5.0)
+    temp_cooldown_m: Optional[int] = Field(default=None, ge=0, le=1440)
+    apply_offset_to_cloud: Optional[bool] = None
+
+
+class ExternalWindowEventRequest(BaseModel):
+    is_open: bool
+    sensor_name: Optional[str] = None
+    skip_delay: bool = False
+
+
+class ExternalTempReadingRequest(BaseModel):
+    external_temp: float = Field(ge=-40.0, le=60.0)
+    sensor_name: Optional[str] = None
 
 
 class ZoneLimitsRequest(BaseModel):
@@ -675,6 +700,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         valve_statuses = {}
         zone_limits = {}
         heating_stats = {}
+        ext_configs = {}
         if skills:
             if hasattr(skills, 'get_away_status'):
                 try:
@@ -723,6 +749,13 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     res = skills.get_all_heating_stats()
                     if isinstance(res, dict):
                         heating_stats = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_zone_external_configs'):
+                try:
+                    res = skills.get_all_zone_external_configs()
+                    if isinstance(res, dict):
+                        ext_configs = res
                 except Exception:
                     pass
 
@@ -883,6 +916,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'limits': zone_limits.get(zone_id) if isinstance(zone_limits, dict) else {'zone_id': zone_id, 'min_temp': None, 'max_temp': None, 'child_lock': False},
                 'heating_stats': heating_stats.get(zone_id) if isinstance(heating_stats, dict) else {'today_minutes': 0, 'last_24h_minutes': 0, 'week_minutes': 0},
                 'air_comfort': air_comfort,
+                'external_sensors': ext_configs.get(zone_id) if isinstance(ext_configs, dict) else None,
                 'offline': bool(
                     leader_device_id is not None
                     and isinstance(getattr(tado_api, 'offline_devices', None), dict)
@@ -1407,6 +1441,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 persistent: Optional[bool] = None,
                 duration_minutes: Optional[int] = None,
                 until_next_block: Optional[bool] = False,
+                presence_aware: Optional[bool] = None,
                 api_key: Optional[str] = Depends(get_api_key)
              ):
         """
@@ -1667,6 +1702,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                         heating_mode=int(eff_mode),
                         override_type='until_next_block' if until_next_block else 'timed',
                         duration_minutes=None if until_next_block else int(duration_minutes),
+                        presence_aware=presence_aware,
                     )
 
             return {
@@ -1787,6 +1823,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 heating_mode=req.heating_mode,
                 override_type=ov_type,
                 duration_minutes=dur,
+                presence_aware=req.presence_aware,
             )
         return {"success": True, "zone_id": zone_id, "temperature": target_t, "override": override_info}
 
@@ -1907,6 +1944,91 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 cloud_applied = False
 
         return {**updated, "cloud_child_lock_applied": cloud_applied}
+
+    @app.get("/zones/{zone_id}/external", tags=["Zones"])
+    async def get_zone_external_sensors(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Get opt-in external window/temperature sensor configuration for a zone."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_zone_external_config'):
+            raise HTTPException(status_code=501, detail="External sensors not supported")
+        return skills.get_zone_external_config(zone_id)
+
+    @app.post("/zones/{zone_id}/external/config", tags=["Zones"])
+    async def update_zone_external_sensors(
+        zone_id: int,
+        req: ExternalSensorsConfigRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Configure opt-in external window contact and room temperature sensor for a zone."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'set_zone_external_config'):
+            raise HTTPException(status_code=501, detail="External sensors not supported")
+        return skills.set_zone_external_config(
+            zone_id,
+            ext_window_enabled=req.ext_window_enabled,
+            ext_window_sensor=req.ext_window_sensor,
+            window_open_delay_s=req.window_open_delay_s,
+            window_close_delay_s=req.window_close_delay_s,
+            window_max_timeout_m=req.window_max_timeout_m,
+            ext_temp_enabled=req.ext_temp_enabled,
+            ext_temp_sensor=req.ext_temp_sensor,
+            temp_threshold_c=req.temp_threshold_c,
+            temp_cooldown_m=req.temp_cooldown_m,
+            apply_offset_to_cloud=req.apply_offset_to_cloud,
+        )
+
+    @app.post("/zones/{zone_id}/external/window", tags=["Zones"])
+    async def report_zone_external_window(
+        zone_id: int,
+        req: ExternalWindowEventRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Handle opt-in external window/door contact open/close event for a zone."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'handle_external_window_event'):
+            raise HTTPException(status_code=501, detail="External sensors not supported")
+        return await skills.handle_external_window_event(
+            zone_id,
+            is_open=req.is_open,
+            sensor_name=req.sensor_name,
+            skip_delay=req.skip_delay,
+        )
+
+    @app.post("/zones/{zone_id}/external/temperature", tags=["Zones"])
+    async def report_zone_external_temperature(
+        zone_id: int,
+        req: ExternalTempReadingRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Feed opt-in external room sensor reading to compute/write TRV temperature offset."""
+        tado_api = get_tado_api()
+        if not tado_api:
+            raise HTTPException(status_code=503, detail="API not initialized")
+        if zone_id not in tado_api.state_manager.zone_cache:
+            raise HTTPException(status_code=404, detail=f"Zone {zone_id} not found")
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'handle_external_temperature_reading'):
+            raise HTTPException(status_code=501, detail="External sensors not supported")
+        return await skills.handle_external_temperature_reading(
+            zone_id,
+            external_temp=req.external_temp,
+            sensor_name=req.sensor_name,
+        )
 
     @app.get("/zones/{zone_id}/schedule", tags=["Schedules"])
     async def get_zone_schedule(zone_id: int, api_key: Optional[str] = Depends(get_api_key)):

@@ -32,7 +32,7 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     conn = sqlite3.connect(db_file)
     cur = conn.execute("PRAGMA user_version")
     ver = cur.fetchone()[0]
-    assert ver == 9
+    assert ver == 10
 
     # Check uuid and cloud_valve_position columns exist and populated
     cur = conn.execute("PRAGMA table_info(zones)")
@@ -57,6 +57,12 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     assert 'zone_skills_config' in tables
     assert 'zone_thermal_profiles' in tables
     assert 'zone_valve_exercise' in tables
+    assert 'zone_external_sensors' in tables
+
+    cur = conn.execute("PRAGMA table_info(zone_manual_overrides)")
+    ov_cols = [r[1] for r in cur.fetchall()]
+    assert 'presence_aware' in ov_cols
+    assert 'presence_state_at_start' in ov_cols
 
     cur = conn.execute("PRAGMA table_info(tado_cloud_settings)")
     cloud_cols = [r[1] for r in cur.fetchall()]

@@ -259,7 +259,27 @@ CREATE TABLE IF NOT EXISTS zone_manual_overrides (
     heating_mode INTEGER NOT NULL DEFAULT 1,
     expires_at TIMESTAMP,
     block_key_at_start TEXT,
+    presence_aware BOOLEAN NOT NULL DEFAULT 1,
+    presence_state_at_start TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS zone_external_sensors (
+    zone_id INTEGER PRIMARY KEY,
+    ext_window_enabled BOOLEAN NOT NULL DEFAULT 0,
+    ext_window_sensor TEXT,
+    window_open_delay_s INTEGER NOT NULL DEFAULT 0,
+    window_close_delay_s INTEGER NOT NULL DEFAULT 0,
+    window_max_timeout_m INTEGER NOT NULL DEFAULT 30,
+    ext_temp_enabled BOOLEAN NOT NULL DEFAULT 0,
+    ext_temp_sensor TEXT,
+    temp_threshold_c REAL NOT NULL DEFAULT 0.5,
+    temp_cooldown_m INTEGER NOT NULL DEFAULT 5,
+    apply_offset_to_cloud BOOLEAN NOT NULL DEFAULT 0,
+    local_temp_offset REAL,
+    last_offset_applied_at TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
 );
 
@@ -286,7 +306,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 9
+    SUPPORTED_SCHEMA_VERSION = 10
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -478,6 +498,29 @@ def ensure_schema_and_migrate(db_path: str):
                     pass
             conn.execute("PRAGMA user_version = 9")
             current_version = 9
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 10: presence-aware overrides + opt-in external sensors table
+    if current_version < 10:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _apply_script_tolerant(conn, SKILLS_SCHEMA)
+            for stmt in (
+                "ALTER TABLE zone_manual_overrides ADD COLUMN presence_aware BOOLEAN NOT NULL DEFAULT 1",
+                "ALTER TABLE zone_manual_overrides ADD COLUMN presence_state_at_start TEXT",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            conn.execute("PRAGMA user_version = 10")
+            current_version = 10
             conn.commit()
         except Exception:
             try:

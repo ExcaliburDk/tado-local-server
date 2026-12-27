@@ -72,9 +72,19 @@ class LocalScheduler:
                 heating_mode INTEGER NOT NULL DEFAULT 1,
                 expires_at TIMESTAMP,
                 block_key_at_start TEXT,
+                presence_aware BOOLEAN NOT NULL DEFAULT 1,
+                presence_state_at_start TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        for stmt in (
+            "ALTER TABLE zone_manual_overrides ADD COLUMN presence_aware BOOLEAN NOT NULL DEFAULT 1",
+            "ALTER TABLE zone_manual_overrides ADD COLUMN presence_state_at_start TEXT",
+        ):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         conn.execute("""
             CREATE TABLE IF NOT EXISTS schedule_profiles (
                 profile_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,6 +133,8 @@ class LocalScheduler:
             "heating_mode": int(row["heating_mode"]),
             "expires_at": exp_str,
             "remaining_seconds": rem_secs,
+            "presence_aware": bool(row["presence_aware"]) if "presence_aware" in row.keys() else True,
+            "presence_state_at_start": row["presence_state_at_start"] if "presence_state_at_start" in row.keys() else None,
         }
 
     def set_manual_override(
@@ -133,6 +145,7 @@ class LocalScheduler:
         override_type: str = "boost",
         duration_minutes: Optional[int] = None,
         now: Optional[datetime.datetime] = None,
+        presence_aware: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Record a timed boost, until-next-block, or persistent manual override for a zone."""
         if now is None:
@@ -143,27 +156,89 @@ class LocalScheduler:
             exp_str = exp_dt.isoformat(timespec="seconds")
         block_sig = self._active_block_signature(zone_id, now=now) if override_type == "until_next_block" else None
 
+        skills = getattr(self.api, "skills_manager", None) if self.api else None
+        if presence_aware is None:
+            presence_aware = True
+            if skills and hasattr(skills, "get_skill"):
+                try:
+                    aw_skill = skills.get_skill("away_mode")
+                    if isinstance(aw_skill, dict) and isinstance(aw_skill.get("config"), dict):
+                        presence_aware = bool(aw_skill["config"].get("clear_overrides_on_presence_change", True))
+                except Exception:
+                    pass
+
+        presence_state = "home"
+        if skills and hasattr(skills, "get_away_status"):
+            try:
+                aw = skills.get_away_status()
+                if isinstance(aw, dict) and aw.get("is_away"):
+                    presence_state = "away"
+            except Exception:
+                pass
+
         conn = self._get_connection()
         try:
             conn.execute(
                 """
-                INSERT INTO zone_manual_overrides
-                    (zone_id, override_type, target_temperature, heating_mode, expires_at, block_key_at_start)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO zone_manual_overrides (
+                    zone_id, override_type, target_temperature, heating_mode,
+                    expires_at, block_key_at_start, presence_aware, presence_state_at_start
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(zone_id) DO UPDATE SET
                     override_type = excluded.override_type,
                     target_temperature = excluded.target_temperature,
                     heating_mode = excluded.heating_mode,
                     expires_at = excluded.expires_at,
                     block_key_at_start = excluded.block_key_at_start,
+                    presence_aware = excluded.presence_aware,
+                    presence_state_at_start = excluded.presence_state_at_start,
                     created_at = CURRENT_TIMESTAMP
                 """,
-                (zone_id, override_type, float(target_temperature), int(heating_mode), exp_str, block_sig),
+                (
+                    zone_id,
+                    override_type,
+                    float(target_temperature),
+                    int(heating_mode),
+                    exp_str,
+                    block_sig,
+                    1 if presence_aware else 0,
+                    presence_state,
+                ),
             )
             conn.commit()
             cur = conn.execute("SELECT * FROM zone_manual_overrides WHERE zone_id = ?", (zone_id,))
             row = cur.fetchone()
             return self._format_override_row(row, now) if row else {"zone_id": zone_id, "active": False}
+        finally:
+            conn.close()
+
+    def clear_overrides_for_presence_change(self, new_presence: str) -> List[int]:
+        """Clear presence-aware overrides created under a different Home/Away state."""
+        conn = self._get_connection()
+        cleared: List[int] = []
+        try:
+            rows = conn.execute(
+                """
+                SELECT zone_id, presence_state_at_start
+                FROM zone_manual_overrides
+                WHERE presence_aware = 1
+                """
+            ).fetchall()
+            for r in rows:
+                prev = r["presence_state_at_start"]
+                if prev is None or prev != new_presence:
+                    cleared.append(int(r["zone_id"]))
+            if cleared:
+                placeholders = ",".join("?" for _ in cleared)
+                conn.execute(
+                    f"DELETE FROM zone_manual_overrides WHERE zone_id IN ({placeholders})",
+                    cleared,
+                )
+                conn.commit()
+                for zid in cleared:
+                    self.last_applied_block.pop(zid, None)
+            return cleared
         finally:
             conn.close()
 
@@ -869,6 +944,11 @@ class LocalScheduler:
                 await skills.check_and_run_valve_exercise()
             except Exception as e:
                 logger.debug(f"[LocalScheduler] Valve exercise check error: {e}")
+        if skills and hasattr(skills, "maybe_refresh_open_meteo"):
+            try:
+                await skills.maybe_refresh_open_meteo()
+            except Exception as e:
+                logger.debug(f"[LocalScheduler] Open-Meteo background refresh error: {e}")
 
     async def _run_loop(self):
         """Periodic evaluation loop."""

@@ -744,3 +744,148 @@ class TestSkillsManager:
         assert budget["quota"]["learned_reset_time_utc"] == "11:10"
         assert budget["quota"]["is_throttled"] is False
 
+    @pytest.mark.asyncio
+    async def test_weather_compensated_early_start_and_auto_refresh(self, skills_db):
+        """Cold outdoor weather lengthens preheat lead time and Open-Meteo auto-refreshes."""
+        import datetime
+        from unittest.mock import patch
+
+        mgr = SkillsManager(skills_db)
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name) VALUES (1, 'Living Room')")
+        conn.execute(
+            "INSERT INTO zone_thermal_profiles "
+            "(zone_id, heating_rate_c_per_hour, sample_count, max_preheat_minutes) "
+            "VALUES (1, 2.0, 5, 180)"
+        )
+        conn.commit()
+        conn.close()
+
+        # Mild weather (12°C): 2.0°C deficit / 2.0 °C/h = 60m + 5m buffer = 65m
+        mgr.set_outdoor_weather(outdoor_temp=12.0, outdoor_humidity=60.0)
+        mild = mgr.calculate_preheat_info(1, current_temp=19.0, next_block_temp=21.0)
+        assert mild["weather_factor"] == 1.0
+        assert mild["lookahead_minutes"] == 65
+
+        # Freezing (-5°C): factor = 1 + (10 - (-5)) * 0.02 = 1.3 -> 78 + 5 = 83m
+        mgr.set_outdoor_weather(outdoor_temp=-5.0, outdoor_humidity=80.0)
+        cold = mgr.calculate_preheat_info(1, current_temp=19.0, next_block_temp=21.0)
+        assert cold["weather_factor"] == 1.3
+        assert cold["lookahead_minutes"] == 83
+
+        # Stale Open-Meteo triggers background refresh once stale (>60m)
+        mgr.set_outdoor_weather(weather_source="open_meteo", latitude=55.67, longitude=12.56)
+        mgr.update_skill_config(
+            SKILL_AIR_COMFORT, {"outdoor_updated_at": "2026-12-27T07:00:00"}
+        )
+        with patch.object(
+            mgr, "fetch_open_meteo_weather", AsyncMock(return_value={"outdoor_temp": 1.0})
+        ) as m_fetch:
+            res = await mgr.maybe_refresh_open_meteo(
+                now=datetime.datetime(2026, 12, 27, 9, 0, 0)
+            )
+            assert res == {"outdoor_temp": 1.0}
+            m_fetch.assert_awaited_once()
+
+    def test_overshoot_and_short_cycling_analysis(self, skills_db, mock_api):
+        """Analyze 7d history for overshoot events and <15m heating short cycles."""
+        import datetime
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        now = datetime.datetime(2026, 12, 27, 12, 0, 0)
+        conn = sqlite3.connect(skills_db)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS device_state_history (
+                device_id INTEGER NOT NULL,
+                timestamp_bucket TEXT NOT NULL,
+                current_temperature REAL,
+                target_temperature REAL,
+                current_heating_cooling_state INTEGER,
+                PRIMARY KEY (device_id, timestamp_bucket)
+            )
+            """
+        )
+        rows = []
+        base = datetime.datetime(2026, 12, 26, 8, 0, 0)
+        for i in range(6):
+            t_on = base + datetime.timedelta(hours=i)
+            t_off = t_on + datetime.timedelta(minutes=8)  # 8m < 15m -> short cycle
+            over_temp = 21.6 if i < 3 else 20.5  # 3 overshoot runs >= 21.0 + 0.8
+            rows.append((10, t_on.strftime("%Y%m%d%H%M%S"), over_temp, 20.0, 1))
+            rows.append((10, t_off.strftime("%Y%m%d%H%M%S"), over_temp, 20.0, 0))
+        conn.executemany(
+            "INSERT INTO device_state_history VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+        dyn = mgr.analyze_heating_dynamics(days=7, now=now)
+        assert dyn[1]["short_cycles"] == 6
+        assert dyn[1]["overshoot_events"] == 3
+        assert dyn[1]["max_overshoot_c"] == 1.6
+
+        diag = mgr.get_diagnostics()
+        issues = " ".join(a["issue"] for a in diag["anomalies"])
+        assert "overshoot" in issues.lower()
+        assert "short-cycling" in issues.lower()
+
+    @pytest.mark.asyncio
+    async def test_presence_aware_overrides_cleared_on_away_change(self, skills_db, mock_api):
+        """Presence-aware overrides are cleared automatically when toggling Home <-> Away."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        mock_api.skills_manager = mgr
+        scheduler = LocalScheduler(mock_api, skills_db)
+        mock_api.scheduler = scheduler
+
+        # Set a presence-aware override while Home
+        ov = scheduler.set_manual_override(
+            1, target_temperature=23.5, duration_minutes=120, now=datetime.datetime(2026, 12, 27, 9, 0)
+        )
+        assert ov["presence_aware"] is True
+        assert ov["presence_state_at_start"] == "home"
+
+        # Switching to Away clears Home override cleanly
+        await mgr.set_away_mode(True, away_temp=16.0)
+        assert scheduler.get_manual_override(1, now=datetime.datetime(2026, 12, 27, 9, 5)) is None
+
+    @pytest.mark.asyncio
+    async def test_opt_in_external_window_and_temp_sensors(self, skills_db, mock_api):
+        """External window & temp calibration stay inactive unless explicitly opted in."""
+        mgr = SkillsManager(skills_db, api=mock_api)
+
+        # Disabled by default
+        res_win_off = await mgr.handle_external_window_event(1, is_open=True, skip_delay=True)
+        assert res_win_off["handled"] is False
+        assert res_win_off["reason"] == "external_window_disabled"
+
+        res_tmp_off = await mgr.handle_external_temperature_reading(1, external_temp=18.0)
+        assert res_tmp_off["handled"] is False
+        assert res_tmp_off["reason"] == "external_temp_disabled"
+
+        # Enable external window contact + open/close restores heating cleanly
+        mgr.set_zone_external_config(
+            1, ext_window_enabled=True, ext_window_sensor="binary_sensor.win"
+        )
+        res_open = await mgr.handle_external_window_event(1, is_open=True, skip_delay=True)
+        assert res_open["handled"] is True
+        assert 1 in mgr.window_saved_states
+
+        # Temperature calibration pauses while window is open
+        mgr.set_zone_external_config(1, ext_temp_enabled=True, temp_threshold_c=0.5)
+        res_paused = await mgr.handle_external_temperature_reading(1, external_temp=18.0)
+        assert res_paused["reason"] == "window_open"
+
+        # Close window -> calibrates local offset (ext 18.0 - trv 19.5 = -1.5°C)
+        res_close = await mgr.handle_external_window_event(1, is_open=False, skip_delay=True)
+        assert res_close["handled"] is True
+        assert 1 not in mgr.window_saved_states
+
+        res_cal = await mgr.handle_external_temperature_reading(1, external_temp=18.0)
+        assert res_cal["handled"] is True
+        assert res_cal["recommended_offset"] == -1.5
+
