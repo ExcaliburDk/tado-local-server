@@ -792,30 +792,21 @@ class TestSkillsManager:
         import datetime
 
         mgr = SkillsManager(skills_db, api=mock_api)
-        now = datetime.datetime(2026, 12, 27, 12, 0, 0)
+        now = datetime.datetime.now().replace(minute=0, second=0, microsecond=0)
         conn = sqlite3.connect(skills_db)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS device_state_history (
-                device_id INTEGER NOT NULL,
-                timestamp_bucket TEXT NOT NULL,
-                current_temperature REAL,
-                target_temperature REAL,
-                current_heating_cooling_state INTEGER,
-                PRIMARY KEY (device_id, timestamp_bucket)
-            )
-            """
-        )
         rows = []
-        base = datetime.datetime(2026, 12, 26, 8, 0, 0)
+        base = now - datetime.timedelta(hours=10)
         for i in range(6):
             t_on = base + datetime.timedelta(hours=i)
             t_off = t_on + datetime.timedelta(minutes=8)  # 8m < 15m -> short cycle
-            over_temp = 21.6 if i < 3 else 20.5  # 3 overshoot runs >= 21.0 + 0.8
+            over_temp = 21.6 if i < 3 else 20.5  # 3 overshoot runs >= 20.0 + 0.8
             rows.append((10, t_on.strftime("%Y%m%d%H%M%S"), over_temp, 20.0, 1))
             rows.append((10, t_off.strftime("%Y%m%d%H%M%S"), over_temp, 20.0, 0))
         conn.executemany(
-            "INSERT INTO device_state_history VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO device_state_history "
+            "(device_id, timestamp_bucket, current_temperature, "
+            "target_temperature, current_heating_cooling_state) "
+            "VALUES (?, ?, ?, ?, ?)",
             rows,
         )
         conn.commit()
