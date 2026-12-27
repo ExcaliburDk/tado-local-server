@@ -171,6 +171,12 @@ CREATE TABLE IF NOT EXISTS tado_cloud_settings (
     night_start TEXT NOT NULL DEFAULT '23:00',
     night_end TEXT NOT NULL DEFAULT '06:00',
     night_interval_minutes INTEGER NOT NULL DEFAULT 0,
+    auto_throttle_enabled BOOLEAN NOT NULL DEFAULT 1,
+    throttle_reserve INTEGER NOT NULL DEFAULT 20,
+    pause_when_throttled BOOLEAN NOT NULL DEFAULT 0,
+    learned_reset_time_utc TEXT,
+    last_observed_remaining INTEGER,
+    last_reset_detected_at TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -195,6 +201,16 @@ CREATE TABLE IF NOT EXISTS zone_schedule_config (
     mode TEXT NOT NULL DEFAULT 'local',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS schedule_profiles (
+    profile_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT,
+    blocks_json TEXT NOT NULL DEFAULT '{}',
+    is_active BOOLEAN NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
 
@@ -270,7 +286,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 8
+    SUPPORTED_SCHEMA_VERSION = 9
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -435,6 +451,33 @@ def ensure_schema_and_migrate(db_path: str):
                     pass
             conn.execute("PRAGMA user_version = 8")
             current_version = 8
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 9: schedule_profiles table + cloud auto-throttle & reset learning columns
+    if current_version < 9:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _apply_script_tolerant(conn, SCHEDULE_SCHEMA)
+            for stmt in (
+                "ALTER TABLE tado_cloud_settings ADD COLUMN auto_throttle_enabled BOOLEAN NOT NULL DEFAULT 1",
+                "ALTER TABLE tado_cloud_settings ADD COLUMN throttle_reserve INTEGER NOT NULL DEFAULT 20",
+                "ALTER TABLE tado_cloud_settings ADD COLUMN pause_when_throttled BOOLEAN NOT NULL DEFAULT 0",
+                "ALTER TABLE tado_cloud_settings ADD COLUMN learned_reset_time_utc TEXT",
+                "ALTER TABLE tado_cloud_settings ADD COLUMN last_observed_remaining INTEGER",
+                "ALTER TABLE tado_cloud_settings ADD COLUMN last_reset_detected_at TEXT",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            conn.execute("PRAGMA user_version = 9")
+            current_version = 9
             conn.commit()
         except Exception:
             try:

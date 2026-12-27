@@ -234,6 +234,12 @@ class TadoCloudAPI:
         self.night_start: str = "23:00"
         self.night_end: str = "06:00"
         self.night_interval_minutes: int = 0
+        self.auto_throttle_enabled: bool = True
+        self.throttle_reserve: int = 20
+        self.pause_when_throttled: bool = False
+        self.learned_reset_time_utc: Optional[str] = None
+        self.last_observed_remaining: Optional[int] = None
+        self.last_reset_detected_at: Optional[str] = None
         self.last_dynamic_sync: float = 0.0
         self.last_static_sync: float = 0.0
         self._sync_wakeup_event: Optional[asyncio.Event] = None
@@ -263,6 +269,12 @@ class TadoCloudAPI:
             "ALTER TABLE tado_cloud_settings ADD COLUMN night_start TEXT NOT NULL DEFAULT '23:00'",
             "ALTER TABLE tado_cloud_settings ADD COLUMN night_end TEXT NOT NULL DEFAULT '06:00'",
             "ALTER TABLE tado_cloud_settings ADD COLUMN night_interval_minutes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN auto_throttle_enabled BOOLEAN NOT NULL DEFAULT 1",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN throttle_reserve INTEGER NOT NULL DEFAULT 20",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN pause_when_throttled BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN learned_reset_time_utc TEXT",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN last_observed_remaining INTEGER",
+            "ALTER TABLE tado_cloud_settings ADD COLUMN last_reset_detected_at TEXT",
         ):
             try:
                 conn.execute(stmt)
@@ -612,7 +624,9 @@ class TadoCloudAPI:
                 """
                 SELECT auto_sync_enabled, dynamic_interval_minutes, static_interval_hours,
                        sync_devices_on_dynamic, calls_reserve,
-                       night_economy_enabled, night_start, night_end, night_interval_minutes
+                       night_economy_enabled, night_start, night_end, night_interval_minutes,
+                       auto_throttle_enabled, throttle_reserve, pause_when_throttled,
+                       learned_reset_time_utc, last_observed_remaining, last_reset_detected_at
                 FROM tado_cloud_settings
                 WHERE id = 1
                 """
@@ -629,6 +643,12 @@ class TadoCloudAPI:
                     night_start,
                     night_end,
                     night_int,
+                    throttle_en,
+                    throttle_res,
+                    pause_thr,
+                    reset_utc,
+                    last_rem,
+                    last_reset_at,
                 ) = row
                 self.auto_sync_enabled = bool(auto_enabled)
                 self.dynamic_interval_minutes = max(
@@ -645,6 +665,12 @@ class TadoCloudAPI:
                 self.night_start = self._normalize_hhmm(night_start, "23:00")
                 self.night_end = self._normalize_hhmm(night_end, "06:00")
                 self.night_interval_minutes = max(0, min(1440, int(night_int or 0)))
+                self.auto_throttle_enabled = bool(throttle_en) if throttle_en is not None else True
+                self.throttle_reserve = max(0, int(throttle_res)) if throttle_res is not None else 20
+                self.pause_when_throttled = bool(pause_thr) if pause_thr is not None else False
+                self.learned_reset_time_utc = reset_utc
+                self.last_observed_remaining = int(last_rem) if last_rem is not None else None
+                self.last_reset_detected_at = last_reset_at
         except sqlite3.OperationalError:
             pass
         finally:
@@ -705,6 +731,11 @@ class TadoCloudAPI:
             'night_start': self.night_start,
             'night_end': self.night_end,
             'night_interval_minutes': self.night_interval_minutes,
+            'auto_throttle_enabled': self.auto_throttle_enabled,
+            'throttle_reserve': self.throttle_reserve,
+            'pause_when_throttled': self.pause_when_throttled,
+            'learned_reset_time_utc': self.learned_reset_time_utc,
+            'last_reset_detected_at': self.last_reset_detected_at,
         }
 
     def update_sync_settings(
@@ -719,8 +750,11 @@ class TadoCloudAPI:
         night_start: Optional[str] = None,
         night_end: Optional[str] = None,
         night_interval_minutes: Optional[int] = None,
+        auto_throttle_enabled: Optional[bool] = None,
+        throttle_reserve: Optional[int] = None,
+        pause_when_throttled: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Update and persist cloud sync interval, reserve, and Night Economy settings."""
+        """Update and persist cloud sync interval, reserve, Night Economy, and Auto-Throttle settings."""
         if auto_sync_enabled is not None:
             self.auto_sync_enabled = bool(auto_sync_enabled)
         if dynamic_interval_minutes is not None:
@@ -747,6 +781,12 @@ class TadoCloudAPI:
             self.night_end = self._normalize_hhmm(night_end, self.night_end)
         if night_interval_minutes is not None:
             self.night_interval_minutes = max(0, min(1440, int(night_interval_minutes)))
+        if auto_throttle_enabled is not None:
+            self.auto_throttle_enabled = bool(auto_throttle_enabled)
+        if throttle_reserve is not None:
+            self.throttle_reserve = max(0, min(5000, int(throttle_reserve)))
+        if pause_when_throttled is not None:
+            self.pause_when_throttled = bool(pause_when_throttled)
 
         conn = sqlite3.connect(self.db_path)
         try:
@@ -756,9 +796,11 @@ class TadoCloudAPI:
                     id, auto_sync_enabled, dynamic_interval_minutes,
                     static_interval_hours, sync_devices_on_dynamic, calls_reserve,
                     night_economy_enabled, night_start, night_end, night_interval_minutes,
+                    auto_throttle_enabled, throttle_reserve, pause_when_throttled,
+                    learned_reset_time_utc, last_observed_remaining, last_reset_detected_at,
                     updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(id) DO UPDATE SET
                     auto_sync_enabled = excluded.auto_sync_enabled,
                     dynamic_interval_minutes = excluded.dynamic_interval_minutes,
@@ -769,6 +811,9 @@ class TadoCloudAPI:
                     night_start = excluded.night_start,
                     night_end = excluded.night_end,
                     night_interval_minutes = excluded.night_interval_minutes,
+                    auto_throttle_enabled = excluded.auto_throttle_enabled,
+                    throttle_reserve = excluded.throttle_reserve,
+                    pause_when_throttled = excluded.pause_when_throttled,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -781,6 +826,12 @@ class TadoCloudAPI:
                     self.night_start,
                     self.night_end,
                     self.night_interval_minutes,
+                    1 if self.auto_throttle_enabled else 0,
+                    self.throttle_reserve,
+                    1 if self.pause_when_throttled else 0,
+                    self.learned_reset_time_utc,
+                    self.last_observed_remaining,
+                    self.last_reset_detected_at,
                 ),
             )
             conn.commit()
@@ -897,6 +948,8 @@ class TadoCloudAPI:
 
         if not self.auto_sync_enabled:
             budget_status = 'paused'
+        elif self.is_quota_throttled():
+            budget_status = 'throttled'
         elif configured_total_calls_per_day > daily_quota:
             budget_status = 'exceeds_limit'
         elif configured_total_calls_per_day > (daily_quota - effective_reserve):
@@ -908,6 +961,7 @@ class TadoCloudAPI:
         if self.auto_sync_enabled and self.last_dynamic_sync > 0:
             next_dynamic_in = max(0, int((self.dynamic_interval_minutes * 60) - (time.time() - self.last_dynamic_sync)))
 
+        throttled = self.is_quota_throttled()
         return {
             'settings': self.get_sync_settings(),
             'equipment': equipment,
@@ -917,6 +971,10 @@ class TadoCloudAPI:
                 'period_seconds': period_seconds,
                 'resets_at': self.rate_limit.resets_at.isoformat() if (self.rate_limit and self.rate_limit.resets_at) else None,
                 'quota_source': 'tado_api' if has_quota else 'default_fallback',
+                'is_throttled': throttled,
+                'throttle_reserve': self.throttle_reserve,
+                'learned_reset_time_utc': self.learned_reset_time_utc,
+                'last_reset_detected_at': self.last_reset_detected_at,
             },
             'calculation': {
                 'calls_per_dynamic_sync': calls_per_dynamic_sync,
@@ -990,7 +1048,21 @@ class TadoCloudAPI:
                         pass
                     continue
 
-                if self.is_in_night_economy_window():
+                if self.is_quota_throttled():
+                    if self.pause_when_throttled:
+                        logger.warning(
+                            "Pausing background cloud sync — remaining calls (%s) <= throttle reserve (%s)",
+                            self.rate_limit.remaining_calls,
+                            self.throttle_reserve,
+                        )
+                        try:
+                            await asyncio.wait_for(self._sync_wakeup_event.wait(), timeout=900)
+                            self._sync_wakeup_event.clear()
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                    dynamic_interval = max(self.dynamic_interval_minutes * 3, 240) * 60
+                elif self.is_in_night_economy_window():
                     if self.night_interval_minutes <= 0:
                         logger.debug("Skipping cloud sync — Night Economy window (%s–%s) active", self.night_start, self.night_end)
                         try:
@@ -1144,16 +1216,69 @@ class TadoCloudAPI:
             'User-Agent': self.USER_AGENT
         }
 
-    def _update_rate_limit(self, headers: Dict[str, str]):
+    def is_quota_throttled(self) -> bool:
+        """Return True when Auto-Throttle is enabled and remaining calls hit throttle_reserve."""
+        if not self.auto_throttle_enabled or not self.rate_limit:
+            return False
+        if self.rate_limit.remaining_calls is None:
+            return False
+        return int(self.rate_limit.remaining_calls) <= int(self.throttle_reserve)
+
+    def _persist_reset_learning(self):
+        """Persist observed remaining calls and learned daily reset time."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO tado_cloud_settings (
+                    id, learned_reset_time_utc, last_observed_remaining, last_reset_detected_at, updated_at
+                )
+                VALUES (1, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                    learned_reset_time_utc = excluded.learned_reset_time_utc,
+                    last_observed_remaining = excluded.last_observed_remaining,
+                    last_reset_detected_at = excluded.last_reset_detected_at,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (self.learned_reset_time_utc, self.last_observed_remaining, self.last_reset_detected_at),
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+    def _update_rate_limit(self, headers: Dict[str, str], now_utc: Optional[datetime] = None):
         """
-        Update rate limit info from response headers.
+        Update rate limit info from response headers and learn daily quota reset time.
 
         Args:
             headers: Response headers dict
+            now_utc: Optional explicit UTC timestamp (useful for tests)
         """
         new_limit = RateLimitInfo.from_headers(headers)
         if new_limit.granted_calls:
             self.rate_limit = new_limit
+            utc_now = now_utc or datetime.utcnow()
+
+            # Learn daily quota reset time from jumps in remaining_calls or header reset seconds
+            rem = new_limit.remaining_calls
+            if rem is not None:
+                if self.last_observed_remaining is not None and rem > self.last_observed_remaining + 5:
+                    self.learned_reset_time_utc = utc_now.strftime("%H:%M")
+                    self.last_reset_detected_at = utc_now.isoformat(timespec="seconds") + "Z"
+                    logger.info(
+                        "[CloudQuota] Detected daily quota reset (%s -> %s calls); learned reset ~%s UTC",
+                        self.last_observed_remaining,
+                        rem,
+                        self.learned_reset_time_utc,
+                    )
+                elif new_limit.resets_at is not None and self.learned_reset_time_utc is None:
+                    delta = new_limit.resets_at - datetime.now()
+                    est_reset_utc = utc_now + delta
+                    self.learned_reset_time_utc = est_reset_utc.strftime("%H:%M")
+                self.last_observed_remaining = rem
+                self._persist_reset_learning()
 
             # Log warning if getting close to limit
             if new_limit.remaining_calls is not None and new_limit.granted_calls:

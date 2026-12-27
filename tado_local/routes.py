@@ -178,6 +178,30 @@ class ZoneLimitsRequest(BaseModel):
     child_lock: Optional[bool] = None
 
 
+class ScheduleProfileSaveRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    description: Optional[str] = None
+    zone_ids: Optional[List[int]] = None
+    activate: bool = True
+
+
+class ScheduleProfileApplyRequest(BaseModel):
+    profile_id: Optional[int] = None
+    profile_name: Optional[str] = None
+    apply_enabled: bool = True
+
+
+class OutdoorWeatherRequest(BaseModel):
+    outdoor_temp: Optional[float] = Field(default=None, ge=-60.0, le=60.0)
+    outdoor_humidity: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    weather_source: Optional[str] = None
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    wall_insulation_factor: Optional[float] = Field(default=None, ge=0.40, le=0.95)
+    ventilation_ah_threshold: Optional[float] = Field(default=None, ge=0.1, le=10.0)
+    fetch_now: bool = False
+
+
 class CloudSyncSettingsRequest(BaseModel):
     auto_sync_enabled: Optional[bool] = None
     dynamic_interval_minutes: Optional[int] = Field(default=None, ge=5, le=1440)
@@ -189,6 +213,9 @@ class CloudSyncSettingsRequest(BaseModel):
     night_start: Optional[str] = None
     night_end: Optional[str] = None
     night_interval_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
+    auto_throttle_enabled: Optional[bool] = None
+    throttle_reserve: Optional[int] = Field(default=None, ge=0, le=5000)
+    pause_when_throttled: Optional[bool] = None
 
 
 def _build_valve_fields(tado_api, zone_id: Optional[int], cur_heating: Optional[int], current_temp: Optional[float], target_temp: Optional[float], real_valve_position: Optional[int] = None) -> Dict[str, Any]:
@@ -889,12 +916,25 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         for zone in zones:
             zone['home_id'] = home_id
 
+        active_profile = (
+            scheduler.get_active_schedule_profile()
+            if (scheduler and hasattr(scheduler, 'get_active_schedule_profile'))
+            else None
+        )
+        outdoor_weather = (
+            skills.get_weather_status()
+            if (skills and hasattr(skills, 'get_weather_status'))
+            else None
+        )
+
         return {
             'homes': homes,
             'zones': zones,
             'count': len(zones),
             'away_mode': away_status,
-            'holiday_mode': holiday_status
+            'holiday_mode': holiday_status,
+            'active_schedule_profile': active_profile,
+            'outdoor_weather': outdoor_weather,
         }
 
     @app.post("/zones/set", tags=["Zones"])
@@ -1941,6 +1981,98 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             logger.error(f"Error getting all schedules: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
+    @app.get("/api/schedules/profiles", tags=["Schedules"])
+    async def list_schedule_profiles(api_key: Optional[str] = Depends(get_api_key)):
+        """List all saved multi-zone schedule profiles."""
+        tado_api = get_tado_api()
+        scheduler = getattr(tado_api, 'scheduler', None) if tado_api else None
+        if not scheduler or not hasattr(scheduler, 'list_schedule_profiles'):
+            raise HTTPException(status_code=503, detail="Schedule profiles not available")
+        return {
+            "profiles": scheduler.list_schedule_profiles(),
+            "active_profile": scheduler.get_active_schedule_profile(),
+        }
+
+    @app.post("/api/schedules/profiles", tags=["Schedules"])
+    async def save_schedule_profile(
+        request: ScheduleProfileSaveRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Snapshot current schedules across all or selected zones as a named profile."""
+        tado_api = get_tado_api()
+        scheduler = getattr(tado_api, 'scheduler', None) if tado_api else None
+        if not scheduler or not hasattr(scheduler, 'save_schedule_profile'):
+            raise HTTPException(status_code=503, detail="Schedule profiles not available")
+        try:
+            return scheduler.save_schedule_profile(
+                name=request.name,
+                description=request.description,
+                zone_ids=request.zone_ids,
+                activate=request.activate,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    async def _apply_profile_and_evaluate(scheduler, profile_id=None, profile_name=None, apply_enabled=True):
+        res = scheduler.apply_schedule_profile(
+            profile_id=profile_id,
+            profile_name=profile_name,
+            apply_enabled=apply_enabled,
+        )
+        for zid in res.get("applied_zones", []):
+            await scheduler.evaluate_zone(zid, force=True)
+        return res
+
+    @app.post("/api/schedules/profiles/apply", tags=["Schedules"])
+    async def apply_schedule_profile_by_body(
+        request: ScheduleProfileApplyRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Apply a named schedule profile by profile_id or profile_name."""
+        tado_api = get_tado_api()
+        scheduler = getattr(tado_api, 'scheduler', None) if tado_api else None
+        if not scheduler or not hasattr(scheduler, 'apply_schedule_profile'):
+            raise HTTPException(status_code=503, detail="Schedule profiles not available")
+        try:
+            return await _apply_profile_and_evaluate(
+                scheduler,
+                profile_id=request.profile_id,
+                profile_name=request.profile_name,
+                apply_enabled=request.apply_enabled,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.post("/api/schedules/profiles/{profile_id}/apply", tags=["Schedules"])
+    async def apply_schedule_profile_by_id(
+        profile_id: int,
+        apply_enabled: bool = True,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Apply a saved schedule profile by profile ID."""
+        tado_api = get_tado_api()
+        scheduler = getattr(tado_api, 'scheduler', None) if tado_api else None
+        if not scheduler or not hasattr(scheduler, 'apply_schedule_profile'):
+            raise HTTPException(status_code=503, detail="Schedule profiles not available")
+        try:
+            return await _apply_profile_and_evaluate(
+                scheduler, profile_id=profile_id, apply_enabled=apply_enabled
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.delete("/api/schedules/profiles/{profile_id}", tags=["Schedules"])
+    async def delete_schedule_profile(profile_id: int, api_key: Optional[str] = Depends(get_api_key)):
+        """Delete a named schedule profile."""
+        tado_api = get_tado_api()
+        scheduler = getattr(tado_api, 'scheduler', None) if tado_api else None
+        if not scheduler or not hasattr(scheduler, 'delete_schedule_profile'):
+            raise HTTPException(status_code=503, detail="Schedule profiles not available")
+        deleted = scheduler.delete_schedule_profile(profile_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Schedule profile not found")
+        return {"deleted": True, "profile_id": profile_id}
+
     # -------------------------------------------------------------------------
     # Skills Endpoints
     # -------------------------------------------------------------------------
@@ -2130,6 +2262,55 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             return skills.get_diagnostics()
         except Exception as e:
             logger.error(f"Error getting diagnostics: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/skills/balancing", tags=["Skills"])
+    async def get_hydraulic_balancing(api_key: Optional[str] = Depends(get_api_key)):
+        """Get hydraulic radiator heating speed comparison across heating rooms."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_hydraulic_balance_report'):
+            raise HTTPException(status_code=503, detail="Balancing report not available")
+        return skills.get_hydraulic_balance_report()
+
+    @app.get("/api/skills/weather", tags=["Skills"])
+    async def get_outdoor_weather(api_key: Optional[str] = Depends(get_api_key)):
+        """Get outdoor weather and wall physics settings for Air Comfort v2."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'get_weather_status'):
+            raise HTTPException(status_code=503, detail="Weather settings not available")
+        return skills.get_weather_status()
+
+    @app.post("/api/skills/weather", tags=["Skills"])
+    async def update_outdoor_weather(
+        request: OutdoorWeatherRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Update outdoor weather telemetry, Open-Meteo coordinates, or wall physics settings."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None)
+        if not skills or not hasattr(skills, 'set_outdoor_weather'):
+            raise HTTPException(status_code=503, detail="Weather settings not available")
+        try:
+            res = skills.set_outdoor_weather(
+                outdoor_temp=request.outdoor_temp,
+                outdoor_humidity=request.outdoor_humidity,
+                weather_source=request.weather_source,
+                latitude=request.latitude,
+                longitude=request.longitude,
+                wall_insulation_factor=request.wall_insulation_factor,
+                ventilation_ah_threshold=request.ventilation_ah_threshold,
+            )
+            if request.fetch_now:
+                res = await skills.fetch_open_meteo_weather(
+                    latitude=request.latitude, longitude=request.longitude
+                )
+            return res
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.error(f"Error updating outdoor weather: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.get("/api/skills/early_start", tags=["Skills"])
@@ -3084,6 +3265,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 night_start=request.night_start,
                 night_end=request.night_end,
                 night_interval_minutes=request.night_interval_minutes,
+                auto_throttle_enabled=request.auto_throttle_enabled,
+                throttle_reserve=request.throttle_reserve,
+                pause_when_throttled=request.pause_when_throttled,
             )
             return cloud_api.calculate_sync_budget()
         except Exception as e:

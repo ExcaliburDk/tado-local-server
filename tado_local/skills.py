@@ -15,8 +15,14 @@ import json
 import logging
 import math
 import sqlite3
+import statistics
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 
 logger = logging.getLogger("tado_local.skills")
 
@@ -84,6 +90,14 @@ DEFAULT_SKILLS_META = {
         "default_config": {
             "mold_risk_humidity": 70.0,
             "dry_air_humidity": 30.0,
+            "wall_insulation_factor": 0.70,
+            "ventilation_ah_threshold": 1.0,
+            "weather_source": "manual",
+            "latitude": None,
+            "longitude": None,
+            "outdoor_temp": None,
+            "outdoor_humidity": None,
+            "outdoor_updated_at": None,
         },
     },
     SKILL_CARE_PROTECT: {
@@ -1205,10 +1219,149 @@ class SkillsManager:
         alpha = ((a * temp) / (b + temp)) + math.log(humidity / 100.0)
         return round((b * alpha) / (a - alpha), 1)
 
+    @staticmethod
+    def calculate_absolute_humidity(
+        temp: Optional[float], humidity: Optional[float]
+    ) -> Optional[float]:
+        """Compute absolute humidity in g/m3 using Magnus saturation vapor formula."""
+        if temp is None or humidity is None:
+            return None
+        rh = max(0.0, min(100.0, float(humidity)))
+        t = float(temp)
+        sat_vp_hpa = 6.112 * math.exp((17.67 * t) / (t + 243.5))
+        ah = (sat_vp_hpa * rh * 2.1674) / (273.15 + t)
+        return round(ah, 2)
+
+    @staticmethod
+    def calculate_cold_wall_surface(
+        indoor_temp: Optional[float],
+        indoor_humidity: Optional[float],
+        outdoor_temp: Optional[float],
+        f_rsi: float = 0.70,
+    ) -> Dict[str, Any]:
+        """Estimate exterior wall inner surface temperature & RH (ISO 13788)."""
+        if indoor_temp is None or indoor_humidity is None or outdoor_temp is None:
+            return {
+                "wall_surface_temp": None,
+                "wall_surface_humidity": None,
+                "wall_condensation_risk": False,
+            }
+        t_in = float(indoor_temp)
+        t_out = float(outdoor_temp)
+        rh_in = max(0.0, min(100.0, float(indoor_humidity)))
+        factor = max(0.40, min(0.95, float(f_rsi)))
+
+        t_surf = t_in - (1.0 - factor) * (t_in - t_out)
+        p_sat_in = 610.78 * math.exp((17.27 * t_in) / (237.3 + t_in))
+        p_vapor = (rh_in / 100.0) * p_sat_in
+        p_sat_surf = 610.78 * math.exp((17.27 * t_surf) / (237.3 + t_surf))
+        rh_surf = min(100.0, (p_vapor / max(1e-6, p_sat_surf)) * 100.0)
+
+        return {
+            "wall_surface_temp": round(t_surf, 1),
+            "wall_surface_humidity": round(rh_surf, 1),
+            "wall_condensation_risk": rh_surf >= 80.0,
+        }
+
+    def get_weather_status(self) -> Dict[str, Any]:
+        """Return configured outdoor weather state used for Air Comfort v2."""
+        skill = self.get_skill(SKILL_AIR_COMFORT)
+        cfg = skill.get("config", {}) if skill else {}
+        out_t = cfg.get("outdoor_temp")
+        out_h = cfg.get("outdoor_humidity")
+        return {
+            "weather_source": cfg.get("weather_source", "manual"),
+            "latitude": cfg.get("latitude"),
+            "longitude": cfg.get("longitude"),
+            "outdoor_temp": float(out_t) if out_t is not None else None,
+            "outdoor_humidity": float(out_h) if out_h is not None else None,
+            "outdoor_ah_g_m3": self.calculate_absolute_humidity(out_t, out_h),
+            "outdoor_updated_at": cfg.get("outdoor_updated_at"),
+            "wall_insulation_factor": float(cfg.get("wall_insulation_factor", 0.70)),
+            "ventilation_ah_threshold": float(cfg.get("ventilation_ah_threshold", 1.0)),
+        }
+
+    def set_outdoor_weather(
+        self,
+        outdoor_temp: Optional[float] = None,
+        outdoor_humidity: Optional[float] = None,
+        weather_source: Optional[str] = None,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        wall_insulation_factor: Optional[float] = None,
+        ventilation_ah_threshold: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Update outdoor temperature/humidity or weather/wall physics config."""
+        updates: Dict[str, Any] = {}
+        if outdoor_temp is not None:
+            updates["outdoor_temp"] = round(float(outdoor_temp), 1)
+            updates["outdoor_updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        if outdoor_humidity is not None:
+            updates["outdoor_humidity"] = round(max(0.0, min(100.0, float(outdoor_humidity))), 1)
+            updates["outdoor_updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        if weather_source is not None:
+            updates["weather_source"] = str(weather_source)
+        if latitude is not None:
+            updates["latitude"] = float(latitude)
+        if longitude is not None:
+            updates["longitude"] = float(longitude)
+        if wall_insulation_factor is not None:
+            updates["wall_insulation_factor"] = round(
+                max(0.40, min(0.95, float(wall_insulation_factor))), 2
+            )
+        if ventilation_ah_threshold is not None:
+            updates["ventilation_ah_threshold"] = round(
+                max(0.1, min(10.0, float(ventilation_ah_threshold))), 2
+            )
+        if updates:
+            self.update_skill_config(SKILL_AIR_COMFORT, updates)
+        return self.get_weather_status()
+
+    async def fetch_open_meteo_weather(
+        self, latitude: Optional[float] = None, longitude: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Fetch current outdoor temperature and humidity from Open-Meteo."""
+        if aiohttp is None:
+            raise RuntimeError("aiohttp is required to fetch Open-Meteo weather")
+        st = self.get_weather_status()
+        lat = latitude if latitude is not None else st.get("latitude")
+        lon = longitude if longitude is not None else st.get("longitude")
+        if lat is None or lon is None:
+            raise ValueError("Latitude and longitude must be set for Open-Meteo")
+
+        url = (
+            "https://api.open-meteo.com/v1/forecast"
+            f"?latitude={float(lat)}&longitude={float(lon)}"
+            "&current=temperature_2m,relative_humidity_2m"
+        )
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Open-Meteo returned HTTP {resp.status}")
+                payload = await resp.json()
+
+        cur = payload.get("current", {})
+        temp = cur.get("temperature_2m")
+        hum = cur.get("relative_humidity_2m")
+        if temp is None or hum is None:
+            raise RuntimeError("Open-Meteo response missing temperature/humidity")
+
+        return self.set_outdoor_weather(
+            outdoor_temp=float(temp),
+            outdoor_humidity=float(hum),
+            weather_source="open_meteo",
+            latitude=float(lat),
+            longitude=float(lon),
+        )
+
     def evaluate_zone_air_comfort(
-        self, temp: Optional[float], humidity: Optional[float]
+        self,
+        temp: Optional[float],
+        humidity: Optional[float],
+        outdoor_temp: Optional[float] = None,
+        outdoor_humidity: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Compute comprehensive air comfort, dew point, and mold risk."""
+        """Compute air comfort, dew point, AH ventilation advice, and cold-wall risk."""
         skill = self.get_skill(SKILL_AIR_COMFORT)
         if skill and not skill.get("enabled", True):
             return None
@@ -1217,14 +1370,37 @@ class SkillsManager:
         mold_threshold = float(config.get("mold_risk_humidity", 70.0))
         dry_threshold = float(config.get("dry_air_humidity", 30.0))
         elevated_threshold = max(dry_threshold + 10.0, mold_threshold - 10.0)
+        f_rsi = float(config.get("wall_insulation_factor", 0.70))
+        ah_vent_thresh = float(config.get("ventilation_ah_threshold", 1.0))
+
+        eff_out_temp = outdoor_temp if outdoor_temp is not None else config.get("outdoor_temp")
+        eff_out_hum = (
+            outdoor_humidity if outdoor_humidity is not None else config.get("outdoor_humidity")
+        )
 
         dew_point = self.calculate_dew_point(temp, humidity)
+        indoor_ah = self.calculate_absolute_humidity(temp, humidity)
+        outdoor_ah = self.calculate_absolute_humidity(eff_out_temp, eff_out_hum)
+        ah_delta = (
+            round(indoor_ah - outdoor_ah, 2)
+            if (indoor_ah is not None and outdoor_ah is not None)
+            else None
+        )
+        vent_advisable = bool(ah_delta is not None and ah_delta >= ah_vent_thresh)
+        wall_info = self.calculate_cold_wall_surface(temp, humidity, eff_out_temp, f_rsi=f_rsi)
 
         if temp is None or humidity is None:
             return {
                 "temp": temp,
                 "humidity": humidity,
                 "dew_point": dew_point,
+                "indoor_ah_g_m3": None,
+                "outdoor_ah_g_m3": outdoor_ah,
+                "ah_delta_g_m3": None,
+                "ventilation_advisable": None,
+                "wall_surface_temp": None,
+                "wall_surface_humidity": None,
+                "wall_condensation_risk": False,
                 "mold_risk": "unknown",
                 "mold_risk_label": "Unknown",
                 "recommendation": "normal",
@@ -1232,17 +1408,31 @@ class SkillsManager:
                 "comfort_level": "unknown",
             }
 
-        # Mold risk calculation based on configured humidity thresholds
-        if humidity >= mold_threshold:
+        # Mold risk calculation based on configured humidity + cold wall surface physics
+        wall_rh = wall_info.get("wall_surface_humidity")
+        wall_cond_risk = bool(wall_info.get("wall_condensation_risk", False))
+        if humidity >= mold_threshold or (wall_rh is not None and wall_rh >= 88.0):
             mold_risk = "high"
             mold_risk_label = "High Mold Risk"
             recommendation = "ventilate"
-            recommendation_label = "Open window to reduce humidity"
-        elif humidity >= elevated_threshold:
+            if ah_delta is not None and not vent_advisable:
+                recommendation_label = "Humid outdoors — use brief cross-ventilation or dehumidify"
+            elif wall_cond_risk and wall_info.get("wall_surface_temp") is not None:
+                recommendation_label = (
+                    f"Cold wall {wall_info['wall_surface_temp']}°C ({wall_rh:.0f}% surf RH) — air out"
+                )
+            else:
+                recommendation_label = "Open window to reduce humidity"
+        elif humidity >= elevated_threshold or wall_cond_risk:
             mold_risk = "moderate"
-            mold_risk_label = "Elevated Humidity"
+            mold_risk_label = "Cold Wall Risk" if wall_cond_risk else "Elevated Humidity"
             recommendation = "ventilate_soon"
-            recommendation_label = "Consider airing out soon"
+            if vent_advisable:
+                recommendation_label = f"Dry air outside (-{ah_delta:.1f} g/m³) — good time to vent"
+            elif ah_delta is not None and ah_delta < 0:
+                recommendation_label = "Outdoor air is damper — avoid long window opening"
+            else:
+                recommendation_label = "Consider airing out soon"
         elif humidity < dry_threshold:
             mold_risk = "low"
             mold_risk_label = "Dry Air"
@@ -1268,6 +1458,13 @@ class SkillsManager:
             "temp": temp,
             "humidity": humidity,
             "dew_point": dew_point,
+            "indoor_ah_g_m3": indoor_ah,
+            "outdoor_ah_g_m3": outdoor_ah,
+            "ah_delta_g_m3": ah_delta,
+            "ventilation_advisable": vent_advisable if ah_delta is not None else None,
+            "wall_surface_temp": wall_info.get("wall_surface_temp"),
+            "wall_surface_humidity": wall_rh,
+            "wall_condensation_risk": wall_cond_risk,
             "mold_risk": mold_risk,
             "mold_risk_label": mold_risk_label,
             "recommendation": recommendation,
@@ -2016,3 +2213,99 @@ class SkillsManager:
         if now is None:
             self._heating_stats_cache = (now_ts, results)
         return results
+
+    def get_hydraulic_balance_report(self) -> Dict[str, Any]:
+        """Compare learned heating speeds across rooms to identify hydraulic imbalances."""
+        profiles = self.get_all_thermal_profiles()
+        heating_stats = self.get_all_heating_stats()
+
+        zones_map: Dict[int, Dict[str, Any]] = {}
+        if self.api and getattr(self.api, "state_manager", None):
+            zones_map = dict(self.api.state_manager.zone_cache)
+
+        if not zones_map:
+            conn = self._get_connection()
+            try:
+                for r in conn.execute(
+                    "SELECT zone_id, name, zone_type, leader_device_id FROM zones ORDER BY zone_id"
+                ).fetchall():
+                    zones_map[int(r["zone_id"])] = dict(r)
+            finally:
+                conn.close()
+
+        calibrated_rates: List[float] = []
+        raw_entries: List[Dict[str, Any]] = []
+        for zid, zinfo in sorted(zones_map.items()):
+            ztype = (zinfo.get("zone_type") or "HEATING").upper()
+            if ztype != "HEATING":
+                continue
+            prof = profiles.get(zid) or self.get_zone_thermal_profile(zid)
+            rate = float(prof.get("heating_rate_c_per_hour", 1.5))
+            samples = int(prof.get("sample_count", 0))
+            stats = heating_stats.get(zid, {})
+            if samples > 0:
+                calibrated_rates.append(rate)
+            raw_entries.append({
+                "zone_id": zid,
+                "name": zinfo.get("name", f"Zone {zid}"),
+                "heating_rate_c_per_hour": round(rate, 2),
+                "minutes_per_degree": prof.get("minutes_per_degree", round(60.0 / max(0.2, rate), 1)),
+                "sample_count": samples,
+                "week_heating_minutes": int(stats.get("week_minutes", 0)),
+            })
+
+        median_rate = round(float(statistics.median(calibrated_rates)), 2) if calibrated_rates else 1.5
+        balanced_cnt = fast_cnt = slow_cnt = uncal_cnt = 0
+        ratios_dev: List[float] = []
+
+        for entry in raw_entries:
+            if entry["sample_count"] <= 0:
+                entry["ratio"] = None
+                entry["pct_vs_median"] = None
+                entry["status"] = "insufficient_data"
+                entry["recommendation"] = "Needs heating history samples (click Learn History)."
+                uncal_cnt += 1
+                continue
+
+            ratio = entry["heating_rate_c_per_hour"] / max(0.2, median_rate)
+            pct_diff = int(round((ratio - 1.0) * 100))
+            entry["ratio"] = round(ratio, 2)
+            entry["pct_vs_median"] = pct_diff
+            ratios_dev.append(abs(ratio - 1.0))
+
+            if ratio >= 1.35:
+                entry["status"] = "fast_flow"
+                entry["recommendation"] = (
+                    "Heats much faster than house median — consider slightly throttling return valve."
+                )
+                fast_cnt += 1
+            elif ratio <= 0.70:
+                entry["status"] = "slow_flow"
+                entry["recommendation"] = (
+                    "Heats slower than median — check lockshield valve opening or bleed radiator air."
+                )
+                slow_cnt += 1
+            else:
+                entry["status"] = "balanced"
+                entry["recommendation"] = "Well balanced relative to other rooms."
+                balanced_cnt += 1
+
+        raw_entries.sort(
+            key=lambda x: (x["ratio"] is None, -(x["ratio"] or 0.0), x["name"])
+        )
+        avg_dev = (sum(ratios_dev) / len(ratios_dev)) if ratios_dev else 0.0
+        balance_score = max(0, min(100, int(round(100.0 - avg_dev * 100.0)))) if calibrated_rates else None
+
+        return {
+            "median_rate_c_per_hour": median_rate,
+            "calibrated_zones": len(calibrated_rates),
+            "total_heating_zones": len(raw_entries),
+            "balance_score": balance_score,
+            "summary": {
+                "balanced": balanced_cnt,
+                "fast_flow": fast_cnt,
+                "slow_flow": slow_cnt,
+                "insufficient_data": uncal_cnt,
+            },
+            "zones": raw_entries,
+        }

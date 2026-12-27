@@ -951,7 +951,7 @@
                 <div class="brand-wrap">
                     <div class="brand-title-row">
                         <span class="brand-title" id="home-name">Tado Local</span>
-                        <span class="version-pill" id="version-badge">v2.1.2</span>
+                        <span class="version-pill" id="version-badge">v2.2.0</span>
                         <button id="demo-mode-badge" class="version-pill" style="display:none; background:var(--m3-secondary-container); color:var(--m3-on-secondary-container); border:none; cursor:pointer;" onclick="exitDemoMode()" title="Click to exit Test Mode and return to Bridge Setup">🧪 Test Mode · Exit</button>
                     </div>
                     <div class="brand-sub" id="header-sub">Loading rooms &amp; status…</div>
@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.1.2</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.2.0</span>
             </div>
         </footer>
     </div>
@@ -1117,12 +1117,16 @@
                     open_window: { icon: '🪟', name: 'Open Window Detection', enabled: true, description: 'Detects sudden temperature drops and pauses heating automatically.', config: { default_open_duration: 30 } },
                     away_mode: { icon: '🚶', name: 'Home / Away Mode', enabled: true, description: 'Eco setback when nobody is home.', config: { away_temp: 16.0 } },
                     valve_exercise: { icon: '🚿', name: 'Valve Exercise (Summer Flush)', enabled: true, description: 'Periodically cycles idle radiator valves to prevent sticking.', config: {} },
-                    air_comfort: { icon: '💧', name: 'Air Comfort & Mold Risk', enabled: true, description: 'Monitors room humidity, dew point and mold risk thresholds.', config: { mold_risk_humidity: 70 } },
+                    air_comfort: { icon: '💧', name: 'Air Comfort & Mold Risk', enabled: true, description: 'Monitors room humidity, dew point and mold risk thresholds.', config: { mold_risk_humidity: 70, wall_insulation_factor: 0.70, ventilation_ah_threshold: 1.0, weather_source: 'manual', outdoor_temp: 2.0, outdoor_humidity: 82 } },
                     care_protect: { icon: '🛡️', name: 'Care & Protect Diagnostics', enabled: true, description: 'Flags stuck valves, low batteries, or stalled heating.', config: {} }
                 },
+                profiles: [
+                    { profile_id: 1, name: 'Normal Winter', description: 'Balanced weekday/weekend comfort', is_active: true, zone_count: 6, block_count: 114 },
+                    { profile_id: 2, name: 'Work From Home', description: 'All-day 21°C heating across Office & Living Room', is_active: false, zone_count: 6, block_count: 114 }
+                ],
                 cloudSync: {
-                    settings: { auto_sync_enabled: true, dynamic_interval_minutes: 240, static_interval_hours: 24, sync_devices_on_dynamic: true, calls_reserve: null, night_economy_enabled: false, night_start: '23:00', night_end: '06:00', night_interval_minutes: 0 },
-                    quota: { daily_quota: 100, remaining_calls: 88 },
+                    settings: { auto_sync_enabled: true, dynamic_interval_minutes: 240, static_interval_hours: 24, sync_devices_on_dynamic: true, calls_reserve: null, night_economy_enabled: false, night_start: '23:00', night_end: '06:00', night_interval_minutes: 0, auto_throttle_enabled: true, throttle_reserve: 20, pause_when_throttled: false, learned_reset_time_utc: '11:15', last_reset_detected_at: null },
+                    quota: { daily_quota: 100, remaining_calls: 88, is_throttled: false, throttle_reserve: 20, learned_reset_time_utc: '11:15' },
                     equipment: { zone_count: 7, device_count: 7, cloud_zones_count: 1 }
                 }
             };
@@ -1150,7 +1154,7 @@
                 if (p === '/setup/status') return jsonResp({ status: 'ready', message: 'Test Mode Active', logs: [] });
                 if (p === '/status') {
                     return jsonResp({
-                        version: '2.1.2-test',
+                        version: '2.2.0-test',
                         cloud_api: {
                             authenticated: true,
                             authentication_required: false,
@@ -1309,6 +1313,7 @@
                 if (p === '/api/cloud/sync') {
                     if (method === 'POST') {
                         mockState.cloudSync.settings = {
+                            ...mockState.cloudSync.settings,
                             auto_sync_enabled: !!body.auto_sync_enabled,
                             dynamic_interval_minutes: body.dynamic_interval_minutes || 240,
                             static_interval_hours: body.static_interval_hours || 24,
@@ -1317,10 +1322,60 @@
                             night_economy_enabled: !!body.night_economy_enabled,
                             night_start: body.night_start || '23:00',
                             night_end: body.night_end || '06:00',
-                            night_interval_minutes: parseInt(body.night_interval_minutes || 0, 10)
+                            night_interval_minutes: parseInt(body.night_interval_minutes || 0, 10),
+                            auto_throttle_enabled: body.auto_throttle_enabled !== undefined ? !!body.auto_throttle_enabled : true,
+                            throttle_reserve: body.throttle_reserve !== undefined ? parseInt(body.throttle_reserve, 10) : 20,
+                            pause_when_throttled: !!body.pause_when_throttled
                         };
+                        mockState.cloudSync.quota.throttle_reserve = mockState.cloudSync.settings.throttle_reserve;
+                        mockState.cloudSync.quota.is_throttled = mockState.cloudSync.settings.auto_throttle_enabled && mockState.cloudSync.quota.remaining_calls <= mockState.cloudSync.settings.throttle_reserve;
                     }
                     return jsonResp(mockState.cloudSync);
+                }
+                if (p === '/api/schedules/profiles') {
+                    if (method === 'POST') {
+                        mockState.profiles.forEach(pr => { if (body.activate !== false) pr.is_active = false; });
+                        const existing = mockState.profiles.find(pr => pr.name.toLowerCase() === String(body.name || '').toLowerCase());
+                        if (existing) { existing.description = body.description || existing.description; existing.is_active = body.activate !== false; return jsonResp(existing); }
+                        const created = { profile_id: Date.now(), name: body.name, description: body.description || null, is_active: body.activate !== false, zone_count: mockState.zones.length, block_count: mockState.zones.length * 19 };
+                        mockState.profiles.push(created);
+                        return jsonResp(created);
+                    }
+                    return jsonResp({ profiles: mockState.profiles, active_profile: mockState.profiles.find(pr => pr.is_active) || null });
+                }
+                if ((m = p.match(/^\/api\/schedules\/profiles\/(\d+)\/apply$/))) {
+                    const pid = Number(m[1]);
+                    mockState.profiles.forEach(pr => { pr.is_active = pr.profile_id === pid; });
+                    return jsonResp({ ok: true, profile_id: pid });
+                }
+                if ((m = p.match(/^\/api\/schedules\/profiles\/(\d+)$/)) && method === 'DELETE') {
+                    mockState.profiles = mockState.profiles.filter(pr => pr.profile_id !== Number(m[1]));
+                    return jsonResp({ deleted: true });
+                }
+                if (p === '/api/skills/balancing') {
+                    const rates = mockState.zones.map(z => z.thermal_profile.heating_rate_c_per_hour).sort((a,b) => a - b);
+                    const med = rates[Math.floor(rates.length / 2)] || 1.5;
+                    return jsonResp({
+                        median_rate_c_per_hour: med,
+                        calibrated_zones: mockState.zones.length,
+                        total_heating_zones: mockState.zones.length,
+                        balance_score: 79,
+                        summary: { balanced: 4, fast_flow: 1, slow_flow: 1, insufficient_data: 0 },
+                        zones: mockState.zones.map(z => {
+                            const r = z.thermal_profile.heating_rate_c_per_hour;
+                            const ratio = Math.round((r / med) * 100) / 100;
+                            const st = ratio >= 1.35 ? 'fast_flow' : (ratio <= 0.70 ? 'slow_flow' : 'balanced');
+                            return { zone_id: z.zone_id, name: z.name, heating_rate_c_per_hour: r, minutes_per_degree: z.thermal_profile.minutes_per_degree, sample_count: z.thermal_profile.sample_count, week_heating_minutes: z.heating_stats.week_minutes, ratio, pct_vs_median: Math.round((ratio - 1) * 100), status: st, recommendation: st === 'fast_flow' ? 'Heats faster than median — consider throttling lockshield slightly.' : (st === 'slow_flow' ? 'Heats slower than median — check flow or bleed radiator.' : 'Well balanced relative to other rooms.') };
+                        })
+                    });
+                }
+                if (p === '/api/skills/weather') {
+                    if (method === 'POST') {
+                        Object.assign(mockState.skills.air_comfort.config, body);
+                        if (body.fetch_now) { mockState.skills.air_comfort.config.outdoor_temp = 3.4; mockState.skills.air_comfort.config.outdoor_humidity = 78; }
+                    }
+                    const cfg = mockState.skills.air_comfort.config;
+                    return jsonResp({ weather_source: cfg.weather_source || 'manual', latitude: cfg.latitude || null, longitude: cfg.longitude || null, outdoor_temp: cfg.outdoor_temp ?? 2.0, outdoor_humidity: cfg.outdoor_humidity ?? 82, outdoor_ah_g_m3: 4.55, wall_insulation_factor: cfg.wall_insulation_factor || 0.70, ventilation_ah_threshold: cfg.ventilation_ah_threshold || 1.0 });
                 }
                 return jsonResp({ ok: true });
             };
@@ -1802,7 +1857,7 @@
 
                             ${(ac.mold_risk === 'high' || ac.mold_risk === 'moderate') ? `
                                 <div class="${ac.mold_risk === 'high' ? 'alert-strip' : 'migration-nudge'}">
-                                    <span>${ac.mold_risk === 'high' ? '⚠️ High Mold Risk' : '💧 Elevated Humidity'} (${hum}% · Dew point ${ac.dew_point ?? '--'}°) — ${escapeHtml(ac.recommendation_label || 'Consider airing out')}</span>
+                                    <span>${ac.mold_risk === 'high' ? '⚠️ ' + escapeHtml(ac.mold_risk_label || 'High Mold Risk') : '💧 ' + escapeHtml(ac.mold_risk_label || 'Elevated Humidity')} (${hum}% · Dew point ${ac.dew_point ?? '--'}°${ac.wall_surface_temp !== null && ac.wall_surface_temp !== undefined ? ` · Wall ${ac.wall_surface_temp}°` : ''}) — ${escapeHtml(ac.recommendation_label || 'Consider airing out')}</span>
                                 </div>
                             ` : ''}
 
@@ -2137,7 +2192,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            openSheet('menu', 'Tado Local v2.1.2', 'Menu & System Controls', () => openMenuSheet());
+            openSheet('menu', 'Tado Local v2.2.0', 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             body.innerHTML = `
                 ${isDemoMode ? `
@@ -2149,8 +2204,14 @@
                     <button class="m3-btn-tonal" style="justify-content:space-between;padding:12px 16px;" onclick="openGuidesSheet()">
                         <span>🧭 Built-in Guides (Schedules, Migration, Preheat)</span><span>→</span>
                     </button>
+                    <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openProfilesSheet()">
+                        <span>📋 Schedule Profiles (Save &amp; Switch House)</span><span>→</span>
+                    </button>
+                    <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openBalancingSheet()">
+                        <span>⚖️ Radiator Balance &amp; Flow Analysis</span><span>→</span>
+                    </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openSkillsSheet()">
-                        <span>⚡ Skills &amp; Diagnostics (Early Start, Open Window, Flush)</span><span>→</span>
+                        <span>⚡ Skills &amp; Diagnostics (Early Start, Air Comfort, Flush)</span><span>→</span>
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openHolidaySheet()">
                         <span>✈️ Holiday Mode (Setback &amp; Auto-Return)</span><span>→</span>
@@ -2917,6 +2978,13 @@
                             <div>
                                 <div style="font-weight:700;">🪟 Open Window &amp; Air Comfort</div>
                                 <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Humidity ${st.hum_perc !== null && st.hum_perc !== undefined ? st.hum_perc + '%' : '--'} · Dew point ${dp !== null ? dp + '°' : '--'} · ${zone.air_comfort ? escapeHtml(ac.mold_risk_label || 'OK') : 'Air Comfort disabled'}</div>
+                                ${zone.air_comfort && (ac.indoor_ah_g_m3 !== null && ac.indoor_ah_g_m3 !== undefined || ac.wall_surface_temp !== null && ac.wall_surface_temp !== undefined) ? `
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant); margin-top:2px;">
+                                        ${ac.indoor_ah_g_m3 !== null && ac.indoor_ah_g_m3 !== undefined ? `Abs: ${ac.indoor_ah_g_m3} g/m³${ac.outdoor_ah_g_m3 !== null && ac.outdoor_ah_g_m3 !== undefined ? ` (out ${ac.outdoor_ah_g_m3})` : ''}` : ''}
+                                        ${ac.wall_surface_temp !== null && ac.wall_surface_temp !== undefined ? ` · Wall: ${ac.wall_surface_temp}° (${ac.wall_surface_humidity ?? '--'}% RH)` : ''}
+                                        ${ac.ventilation_advisable === true ? ' · 🪟 Venting advisable' : (ac.ventilation_advisable === false ? ' · Damper outside' : '')}
+                                    </div>
+                                ` : ''}
                             </div>
                             <select id="room-win-timeout" class="m3-select m3-input-sm" onchange="saveRoomWindowTimeout(${zone.zone_id}, this.value)">
                                 ${[5, 10, 15, 20, 30, 45, 60].map(m => `<option value="${m}" ${(zone.window_open_time || 30)===m?'selected':''}>${m} min</option>`).join('')}
@@ -3109,12 +3177,30 @@
                     } else if (k === 'air_comfort') {
                         const cfg = s.config || {};
                         const thr = Number(cfg.mold_risk_humidity || 70);
+                        const fRsi = Number(cfg.wall_insulation_factor || 0.70);
+                        const outT = cfg.outdoor_temp !== null && cfg.outdoor_temp !== undefined ? cfg.outdoor_temp : '';
+                        const outH = cfg.outdoor_humidity !== null && cfg.outdoor_humidity !== undefined ? cfg.outdoor_humidity : '';
                         extra = `
                             <div class="sheet-row">
                                 <span>High Mold Risk Humidity</span>
                                 <select class="m3-select m3-input-sm" onchange="updateSkillConfigParam('${k}', 'mold_risk_humidity', parseFloat(this.value))">
                                     ${[60,65,70,75,80].map(h => `<option value="${h}" ${thr===h?'selected':''}>${h}%</option>`).join('')}
                                 </select>
+                            </div>
+                            <div class="sheet-row">
+                                <span>Wall Insulation (ISO 13788 f_Rsi)</span>
+                                <select class="m3-select m3-input-sm" onchange="updateSkillConfigParam('${k}', 'wall_insulation_factor', parseFloat(this.value))">
+                                    <option value="0.55" ${Math.abs(fRsi-0.55)<0.03?'selected':''}>0.55 (Old/Uninsulated)</option>
+                                    <option value="0.70" ${Math.abs(fRsi-0.70)<0.03?'selected':''}>0.70 (Standard)</option>
+                                    <option value="0.85" ${Math.abs(fRsi-0.85)<0.03?'selected':''}>0.85 (Well Insulated)</option>
+                                </select>
+                            </div>
+                            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-size:12px;">
+                                <span>Outdoor:</span>
+                                <input id="ac-out-temp" type="number" step="0.5" placeholder="°C" value="${outT}" class="m3-input m3-input-sm" style="width:68px;">
+                                <input id="ac-out-hum" type="number" step="1" placeholder="% RH" value="${outH}" class="m3-input m3-input-sm" style="width:68px;">
+                                <button class="m3-btn-outlined" style="padding:5px 10px;font-size:12px;" onclick="saveOutdoorWeatherManual()">Save Outdoor</button>
+                                <button class="m3-btn-tonal" style="padding:5px 10px;font-size:12px;" onclick="openWeatherSetupPrompt()">🌐 Open-Meteo</button>
                             </div>
                         `;
                     } else if (k === 'care_protect') {
@@ -3281,6 +3367,30 @@
                     <div id="cs-budget-box" class="budget-box status-safe"></div>
                 </div>
 
+                <div class="sheet-section">
+                    <div class="sheet-row">
+                        <div>
+                            <span style="font-weight:700;">🛡️ Auto-Throttle &amp; Reset Learning</span>
+                            <div style="font-size:11px; color:var(--m3-on-surface-variant);">
+                                ${q.is_throttled ? '<span style="color:var(--m3-danger);font-weight:700;">⚠️ Currently throttled to preserve API reserve</span>' : 'Slows or pauses background sync if remaining calls hit reserve.'}
+                                ${q.learned_reset_time_utc ? ` · Learned reset: <strong>~${escapeHtml(q.learned_reset_time_utc)} UTC</strong>` : ''}
+                            </div>
+                        </div>
+                        <label class="m3-switch">
+                            <input type="checkbox" id="cs-auto-throttle" ${s.auto_throttle_enabled !== false ? 'checked' : ''}>
+                            <span class="m3-switch-track"></span>
+                        </label>
+                    </div>
+                    <div class="sheet-row">
+                        <span>Throttle Reserve (calls remaining)</span>
+                        <input id="cs-throttle-reserve" type="number" min="0" max="5000" value="${s.throttle_reserve !== undefined && s.throttle_reserve !== null ? s.throttle_reserve : 20}" class="m3-input m3-input-sm" style="width:92px;">
+                    </div>
+                    <div class="sheet-row">
+                        <span>Pause background sync completely when throttled</span>
+                        <input id="cs-pause-throttled" type="checkbox" ${s.pause_when_throttled ? 'checked' : ''}>
+                    </div>
+                </div>
+
                 <div style="display:flex; gap:8px; flex-wrap:wrap;">
                     <button class="m3-btn-outlined" onclick="runRefresh('/refresh/cloud?battery_only=true', this, 'Cloud data synced').then(openCloudSyncSheet)">🔄 Sync Now</button>
                     <button class="m3-btn-filled" style="flex:1;" id="cs-save-btn" onclick="saveCloudSyncSettings()">Save Settings</button>
@@ -3364,7 +3474,10 @@
                         night_economy_enabled: document.getElementById('cs-night-enabled')?.checked,
                         night_start: document.getElementById('cs-night-start')?.value || '23:00',
                         night_end: document.getElementById('cs-night-end')?.value || '06:00',
-                        night_interval_minutes: parseInt(document.getElementById('cs-night-interval')?.value || '0', 10)
+                        night_interval_minutes: parseInt(document.getElementById('cs-night-interval')?.value || '0', 10),
+                        auto_throttle_enabled: document.getElementById('cs-auto-throttle')?.checked !== false,
+                        throttle_reserve: parseInt(document.getElementById('cs-throttle-reserve')?.value || '20', 10),
+                        pause_when_throttled: !!document.getElementById('cs-pause-throttled')?.checked
                     })
                 });
                 if (!res.ok) throw new Error('Could not save settings');
@@ -3702,6 +3815,177 @@
                 eventSource.close();
                 setTimeout(setupEventStream, 5000);
             };
+        }
+
+        // =========================================================
+        // Schedule Profiles, Radiator Balance & Outdoor Weather
+        // =========================================================
+        async function openProfilesSheet() {
+            openSheet('profiles', 'Whole-House Presets', '📋 Schedule Profiles', () => openProfilesSheet());
+            const body = document.getElementById('sheet-body');
+            body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Loading profiles…</div>';
+            try {
+                const res = await fetch('/api/schedules/profiles');
+                const data = await res.json();
+                const profiles = data.profiles || [];
+                body.innerHTML = `
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">Save Current Schedules as Profile</div>
+                        <div style="font-size:12px; color:var(--m3-on-surface-variant);">Captures all rooms' active state and time blocks into one reusable preset.</div>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <input id="prof-new-name" class="m3-input" placeholder="e.g. Work From Home" style="flex:1; min-width:160px;">
+                            <button class="m3-btn-filled" onclick="saveNewScheduleProfile()">Save Profile</button>
+                        </div>
+                        <input id="prof-new-desc" class="m3-input" placeholder="Optional description">
+                    </div>
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">Saved Profiles (${profiles.length})</div>
+                        ${profiles.length === 0 ? `<div style="font-size:12.5px; color:var(--m3-on-surface-variant);">No profiles saved yet. Save your current house schedule above to switch presets with one click.</div>` : profiles.map(p => `
+                            <div class="sheet-row" style="padding:10px; border:1px solid var(--m3-outline-variant); border-radius:12px;">
+                                <div style="min-width:0; flex:1;">
+                                    <div style="font-weight:700;">${escapeHtml(p.name)} ${p.is_active ? '<span class="m3-chip active" style="margin-left:6px;padding:2px 8px;font-size:11px;">Active</span>' : ''}</div>
+                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${p.zone_count || 0} rooms · ${p.block_count || 0} blocks${p.description ? ' · ' + escapeHtml(p.description) : ''}</div>
+                                </div>
+                                <div style="display:flex; gap:6px;">
+                                    <button class="${p.is_active ? 'm3-btn-outlined' : 'm3-btn-tonal'}" style="padding:6px 12px;font-size:12px;" onclick="applyScheduleProfile(${p.profile_id})">${p.is_active ? 'Re-apply' : 'Activate'}</button>
+                                    <button class="m3-btn-outlined" style="padding:6px 10px;font-size:12px;color:var(--m3-danger);" onclick="deleteScheduleProfile(${p.profile_id})">✕</button>
+                                </div>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+            } catch (e) {
+                body.innerHTML = `<div style="color:var(--m3-danger);">Failed loading profiles: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        async function saveNewScheduleProfile() {
+            const name = (document.getElementById('prof-new-name')?.value || '').trim();
+            const description = (document.getElementById('prof-new-desc')?.value || '').trim() || null;
+            if (!name) { showError('Enter a profile name first'); return; }
+            try {
+                const res = await fetch('/api/schedules/profiles', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name, description, activate: true })
+                });
+                if (!res.ok) throw new Error('Could not save profile');
+                showSuccess(`Saved schedule profile '${name}'`);
+                await openProfilesSheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function applyScheduleProfile(profileId) {
+            try {
+                const res = await fetch(`/api/schedules/profiles/${profileId}/apply`, { method: 'POST' });
+                if (!res.ok) throw new Error('Could not apply profile');
+                await loadZones();
+                showSuccess('Schedule profile activated across rooms!');
+                await openProfilesSheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function deleteScheduleProfile(profileId) {
+            if (!confirm('Delete this saved schedule profile?')) return;
+            try {
+                const res = await fetch(`/api/schedules/profiles/${profileId}`, { method: 'DELETE' });
+                if (!res.ok) throw new Error('Delete failed');
+                showSuccess('Profile deleted');
+                await openProfilesSheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function openBalancingSheet() {
+            openSheet('balancing', 'Hydraulics & Flow', '⚖️ Radiator Balance', () => openBalancingSheet());
+            const body = document.getElementById('sheet-body');
+            body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Analyzing radiator heating speeds…</div>';
+            try {
+                const res = await fetch('/api/skills/balancing');
+                const data = await res.json();
+                const zList = data.zones || [];
+                const maxRate = Math.max(2.5, ...zList.map(z => Number(z.heating_rate_c_per_hour || 0)));
+                const badgeFor = (st) => {
+                    if (st === 'fast_flow') return '<span style="color:var(--m3-heating);font-weight:700;">⚡ Fast Flow</span>';
+                    if (st === 'slow_flow') return '<span style="color:var(--m3-danger);font-weight:700;">🐢 Slow Flow</span>';
+                    if (st === 'balanced') return '<span style="color:var(--m3-success);font-weight:700;">✓ Balanced</span>';
+                    return '<span style="color:var(--m3-on-surface-variant);">— No Samples</span>';
+                };
+                body.innerHTML = `
+                    <div class="stats-mini-grid">
+                        <div class="stat-mini-card"><div class="stat-mini-label">House Median</div><div class="stat-mini-val">${data.median_rate_c_per_hour} °C/h</div></div>
+                        <div class="stat-mini-card"><div class="stat-mini-label">Balance Score</div><div class="stat-mini-val">${data.balance_score !== null && data.balance_score !== undefined ? data.balance_score + '%' : '—'}</div></div>
+                    </div>
+                    <div class="sheet-section">
+                        <div style="font-size:12px; color:var(--m3-on-surface-variant);">Compares learned heating rates across radiators. Rooms far above median may rob flow from slower rooms; rooms far below may need lockshield opening or bleeding.</div>
+                        <button class="m3-btn-tonal" onclick="learnAllThermalHistory().then(openBalancingSheet)">📊 Learn All Room Speeds from History</button>
+                    </div>
+                    <div class="sheet-section">
+                        ${zList.map(z => {
+                            const pctW = Math.min(100, Math.round(((z.heating_rate_c_per_hour || 0) / maxRate) * 100));
+                            const medW = Math.min(100, Math.round(((data.median_rate_c_per_hour || 1.5) / maxRate) * 100));
+                            const diffStr = z.pct_vs_median !== null && z.pct_vs_median !== undefined ? `${z.pct_vs_median >= 0 ? '+' : ''}${z.pct_vs_median}% vs median` : 'uncalibrated';
+                            return `
+                                <div style="display:flex; flex-direction:column; gap:4px; padding:8px 0; border-bottom:1px solid var(--m3-outline-variant);">
+                                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                                        <strong>${escapeHtml(z.name)}</strong>
+                                        <span style="font-size:12px;">${badgeFor(z.status)}</span>
+                                    </div>
+                                    <div style="position:relative; height:10px; border-radius:99px; background:var(--m3-surface-container-highest); overflow:hidden;">
+                                        <div style="height:100%; width:${pctW}%; background:${z.status==='fast_flow'?'var(--m3-heating)':(z.status==='slow_flow'?'var(--m3-danger)':'var(--m3-local)')}; border-radius:99px;"></div>
+                                        <div title="House median" style="position:absolute; top:0; bottom:0; left:${medW}%; width:2px; background:var(--m3-on-surface);"></div>
+                                    </div>
+                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${z.heating_rate_c_per_hour} °C/h (${diffStr}) · ${z.sample_count} samples</div>
+                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${escapeHtml(z.recommendation || '')}</div>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                `;
+            } catch (e) {
+                body.innerHTML = `<div style="color:var(--m3-danger);">Failed loading radiator balance: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        async function saveOutdoorWeatherManual() {
+            const tVal = document.getElementById('ac-out-temp')?.value;
+            const hVal = document.getElementById('ac-out-hum')?.value;
+            const payload = { weather_source: 'manual' };
+            if (tVal !== undefined && tVal !== '') payload.outdoor_temp = parseFloat(tVal);
+            if (hVal !== undefined && hVal !== '') payload.outdoor_humidity = parseFloat(hVal);
+            try {
+                const res = await fetch('/api/skills/weather', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) throw new Error('Failed saving outdoor weather');
+                await loadZones();
+                showSuccess('Outdoor conditions updated');
+                if (activeSheetType === 'skills') await openSkillsSheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function openWeatherSetupPrompt() {
+            const lat = prompt('Enter latitude (e.g. 55.6761 for Copenhagen):', '55.6761');
+            if (lat === null) return;
+            const lon = prompt('Enter longitude (e.g. 12.5683 for Copenhagen):', '12.5683');
+            if (lon === null) return;
+            try {
+                const res = await fetch('/api/skills/weather', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        weather_source: 'open_meteo',
+                        latitude: parseFloat(lat),
+                        longitude: parseFloat(lon),
+                        fetch_now: true
+                    })
+                });
+                if (!res.ok) throw new Error('Open-Meteo fetch failed');
+                await loadZones();
+                showSuccess('Fetched live outdoor weather via Open-Meteo');
+                if (activeSheetType === 'skills') await openSkillsSheet();
+            } catch (e) { showError(e.message); }
         }
 
         // Initialize theme and check bridge pairing / Test Mode after all state is declared

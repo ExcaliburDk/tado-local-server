@@ -625,3 +625,121 @@ class TestSkillsManager:
         assert m_ha is not None, "version missing in home-assistant/config.yaml"
         assert __version__ == m_py.group(1) == m_ha.group(1)
 
+    @pytest.mark.asyncio
+    async def test_schedule_profiles_save_apply_delete(self, skills_db, mock_api):
+        """Named schedule profiles snapshot, switch multi-zone blocks, and delete cleanly."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        scheduler = LocalScheduler(mock_api, skills_db)
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name) VALUES (1, 'Living Room')")
+        conn.execute("INSERT INTO zones (zone_id, name) VALUES (2, 'Bedroom')")
+        conn.commit()
+        conn.close()
+
+        scheduler.save_zone_schedule(
+            1, [{"day_of_week": -1, "start_time": "06:00", "target_temperature": 21.0}], True
+        )
+        scheduler.save_zone_schedule(
+            2, [{"day_of_week": -1, "start_time": "06:00", "target_temperature": 18.0}], True
+        )
+        p1 = scheduler.save_schedule_profile("Normal Winter", description="Everyday")
+        assert p1["is_active"] is True
+        assert p1["zone_count"] == 2
+
+        scheduler.save_zone_schedule(
+            1, [{"day_of_week": -1, "start_time": "06:00", "target_temperature": 16.0}], False
+        )
+        p2 = scheduler.save_schedule_profile("Summer Standby")
+        assert p2["is_active"] is True
+        assert scheduler.get_active_schedule_profile()["name"] == "Summer Standby"
+
+        applied = scheduler.apply_schedule_profile(profile_name="Normal Winter")
+        assert applied["is_active"] is True
+        assert set(applied["applied_zones"]) == {1, 2}
+        assert scheduler.get_zone_schedule(1)["enabled"] is True
+        assert scheduler.get_zone_schedule(1)["blocks"][0]["target_temperature"] == 21.0
+        res = await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 27, 10, 0))
+        assert res == 21.0
+
+        assert scheduler.delete_schedule_profile(p2["profile_id"]) is True
+        assert len(scheduler.list_schedule_profiles()) == 1
+
+    def test_hydraulic_balance_report(self, skills_db, mock_api):
+        """Balancing analyzer compares heating rates vs house median across rooms."""
+        mock_api.state_manager.zone_cache = {
+            1: {"zone_id": 1, "name": "Office", "zone_type": "HEATING", "leader_device_id": 10},
+            2: {"zone_id": 2, "name": "Living Room", "zone_type": "HEATING", "leader_device_id": 20},
+            3: {"zone_id": 3, "name": "Hallway", "zone_type": "HEATING", "leader_device_id": 30},
+        }
+        mgr = SkillsManager(skills_db, api=mock_api)
+        conn = sqlite3.connect(skills_db)
+        for zid, name in ((1, "Office"), (2, "Living Room"), (3, "Hallway")):
+            conn.execute("INSERT INTO zones (zone_id, name) VALUES (?, ?)", (zid, name))
+        conn.execute(
+            "INSERT INTO zone_thermal_profiles (zone_id, heating_rate_c_per_hour, sample_count) "
+            "VALUES (1, 3.0, 5), (2, 1.5, 5), (3, 0.8, 5)"
+        )
+        conn.commit()
+        conn.close()
+
+        report = mgr.get_hydraulic_balance_report()
+        assert report["median_rate_c_per_hour"] == 1.5
+        assert report["summary"]["fast_flow"] == 1
+        assert report["summary"]["balanced"] == 1
+        assert report["summary"]["slow_flow"] == 1
+        assert report["balance_score"] is not None
+        statuses = {z["name"]: z["status"] for z in report["zones"]}
+        assert statuses == {
+            "Office": "fast_flow",
+            "Living Room": "balanced",
+            "Hallway": "slow_flow",
+        }
+
+    def test_air_comfort_v2_cold_wall_and_ventilation(self, skills_db):
+        """Air Comfort v2 computes AH ventilation delta and ISO 13788 cold-wall risk."""
+        mgr = SkillsManager(skills_db)
+        mgr.set_outdoor_weather(
+            outdoor_temp=-2.0,
+            outdoor_humidity=85.0,
+            wall_insulation_factor=0.65,
+            ventilation_ah_threshold=1.0,
+        )
+
+        # Warm damp room (20°C, 65% RH) with -2°C outside: surface is ~12.3°C -> >88% surf RH
+        res = mgr.evaluate_zone_air_comfort(temp=20.0, humidity=65.0)
+        assert res is not None
+        assert res["indoor_ah_g_m3"] > res["outdoor_ah_g_m3"]
+        assert res["ventilation_advisable"] is True
+        assert res["wall_surface_temp"] is not None
+        assert res["wall_condensation_risk"] is True
+        assert res["mold_risk"] == "high"
+
+    def test_cloud_auto_throttle_and_reset_learning(self, skills_db, mock_api):
+        """Cloud API learns daily quota reset time and enforces reserve auto-throttle."""
+        import datetime
+        from tado_local.cloud import TadoCloudAPI
+
+        cloud = TadoCloudAPI(skills_db, tado_api=mock_api)
+        cloud.update_sync_settings(auto_throttle_enabled=True, throttle_reserve=20)
+
+        t1 = datetime.datetime(2026, 12, 27, 10, 50, 0)
+        cloud._update_rate_limit(
+            {"ratelimit-policy": '"perday";q=100;w=86400', "ratelimit": '"perday";r=15;t=1200'},
+            now_utc=t1,
+        )
+        assert cloud.is_quota_throttled() is True
+
+        t2 = datetime.datetime(2026, 12, 27, 11, 10, 0)
+        cloud._update_rate_limit(
+            {"ratelimit-policy": '"perday";q=100;w=86400', "ratelimit": '"perday";r=99;t=86300'},
+            now_utc=t2,
+        )
+        assert cloud.is_quota_throttled() is False
+        assert cloud.learned_reset_time_utc == "11:10"
+        assert cloud.last_reset_detected_at is not None
+        budget = cloud.calculate_sync_budget()
+        assert budget["quota"]["learned_reset_time_utc"] == "11:10"
+        assert budget["quota"]["is_throttled"] is False
+

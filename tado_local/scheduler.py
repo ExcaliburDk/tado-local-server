@@ -23,6 +23,7 @@ app schedule by maintaining target temperatures on schedule transitions.
 
 import asyncio
 import datetime
+import json
 import logging
 import sqlite3
 from typing import Dict, List, Optional, Tuple, Any
@@ -72,6 +73,17 @@ class LocalScheduler:
                 expires_at TIMESTAMP,
                 block_key_at_start TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schedule_profiles (
+                profile_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT,
+                blocks_json TEXT NOT NULL DEFAULT '{}',
+                is_active BOOLEAN NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         return conn
@@ -374,6 +386,186 @@ class LocalScheduler:
         logger.info(f"Saved {len(blocks)} local schedule blocks for zone {zone_id}")
 
         return self.get_zone_schedule(zone_id)
+
+    # ------------------------------------------------------------------
+    # Named Schedule Profiles (multi-zone snapshots)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_profile_row(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            snapshot = json.loads(row["blocks_json"] or "{}")
+        except (ValueError, TypeError):
+            snapshot = {}
+        zone_count = len(snapshot)
+        block_count = sum(
+            len(v.get("blocks", [])) for v in snapshot.values() if isinstance(v, dict)
+        )
+        return {
+            "profile_id": int(row["profile_id"]),
+            "name": row["name"],
+            "description": row["description"],
+            "is_active": bool(row["is_active"]),
+            "zone_count": zone_count,
+            "block_count": block_count,
+            "zones": snapshot,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_schedule_profiles(self) -> List[Dict[str, Any]]:
+        """List all saved multi-zone schedule profiles."""
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT profile_id, name, description, blocks_json, is_active, created_at, updated_at
+                FROM schedule_profiles
+                ORDER BY is_active DESC, name COLLATE NOCASE ASC
+                """
+            ).fetchall()
+            return [self._format_profile_row(r) for r in rows]
+        finally:
+            conn.close()
+
+    def get_active_schedule_profile(self) -> Optional[Dict[str, Any]]:
+        """Return currently active schedule profile if one is active."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                """
+                SELECT profile_id, name, description, blocks_json, is_active, created_at, updated_at
+                FROM schedule_profiles
+                WHERE is_active = 1
+                LIMIT 1
+                """
+            ).fetchone()
+            return self._format_profile_row(row) if row else None
+        finally:
+            conn.close()
+
+    def save_schedule_profile(
+        self,
+        name: str,
+        description: Optional[str] = None,
+        zone_ids: Optional[List[int]] = None,
+        activate: bool = True,
+    ) -> Dict[str, Any]:
+        """Snapshot current schedules across all or selected zones as a named profile."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Profile name cannot be empty")
+
+        conn = self._get_connection()
+        try:
+            cur = conn.cursor()
+            if zone_ids is None:
+                zrows = cur.execute("SELECT zone_id, name FROM zones ORDER BY zone_id ASC").fetchall()
+                target_zids = [int(r["zone_id"]) for r in zrows]
+            else:
+                target_zids = [int(z) for z in zone_ids]
+
+            snapshot: Dict[str, Any] = {}
+            for zid in target_zids:
+                sched = self.get_zone_schedule(zid)
+                snapshot[str(zid)] = {
+                    "enabled": bool(sched.get("enabled", False)),
+                    "blocks": [
+                        {
+                            "day_of_week": int(b["day_of_week"]),
+                            "start_time": str(b["start_time"]),
+                            "target_temperature": float(b["target_temperature"]),
+                        }
+                        for b in sched.get("blocks", [])
+                    ],
+                }
+
+            blocks_json = json.dumps(snapshot)
+            if activate:
+                cur.execute("UPDATE schedule_profiles SET is_active = 0")
+
+            cur.execute(
+                """
+                INSERT INTO schedule_profiles (name, description, blocks_json, is_active, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(name) DO UPDATE SET
+                    description = COALESCE(excluded.description, schedule_profiles.description),
+                    blocks_json = excluded.blocks_json,
+                    is_active = CASE WHEN ? = 1 THEN 1 ELSE schedule_profiles.is_active END,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (clean_name, description, blocks_json, 1 if activate else 0, 1 if activate else 0),
+            )
+            conn.commit()
+            row = cur.execute(
+                """
+                SELECT profile_id, name, description, blocks_json, is_active, created_at, updated_at
+                FROM schedule_profiles
+                WHERE name = ?
+                """,
+                (clean_name,),
+            ).fetchone()
+            return self._format_profile_row(row)
+        finally:
+            conn.close()
+
+    def apply_schedule_profile(
+        self,
+        profile_id: Optional[int] = None,
+        profile_name: Optional[str] = None,
+        apply_enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """Restore schedules from a named profile across its zones and mark it active."""
+        conn = self._get_connection()
+        try:
+            if profile_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM schedule_profiles WHERE profile_id = ?", (int(profile_id),)
+                ).fetchone()
+            elif profile_name is not None:
+                row = conn.execute(
+                    "SELECT * FROM schedule_profiles WHERE LOWER(name) = LOWER(?)",
+                    (profile_name.strip(),),
+                ).fetchone()
+            else:
+                raise ValueError("Provide profile_id or profile_name")
+
+            if not row:
+                raise ValueError("Schedule profile not found")
+
+            profile = self._format_profile_row(row)
+            pid = profile["profile_id"]
+            conn.execute("UPDATE schedule_profiles SET is_active = 0")
+            conn.execute(
+                "UPDATE schedule_profiles SET is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE profile_id = ?",
+                (pid,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        applied_zones: List[int] = []
+        for zid_str, zone_cfg in profile["zones"].items():
+            if not isinstance(zone_cfg, dict):
+                continue
+            zid = int(zid_str)
+            en = bool(zone_cfg.get("enabled", False)) if apply_enabled else None
+            self.save_zone_schedule(zid, zone_cfg.get("blocks", []), enabled=en)
+            applied_zones.append(zid)
+
+        profile["is_active"] = True
+        profile["applied_zones"] = applied_zones
+        return profile
+
+    def delete_schedule_profile(self, profile_id: int) -> bool:
+        """Delete a named schedule profile."""
+        conn = self._get_connection()
+        try:
+            cur = conn.execute("DELETE FROM schedule_profiles WHERE profile_id = ?", (int(profile_id),))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
 
     def get_active_block(
         self,
