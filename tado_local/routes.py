@@ -249,7 +249,38 @@ class OutdoorWeatherRequest(BaseModel):
     longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     wall_insulation_factor: Optional[float] = Field(default=None, ge=0.40, le=0.95)
     ventilation_ah_threshold: Optional[float] = Field(default=None, ge=0.1, le=10.0)
+    operative_comfort_enabled: Optional[bool] = None
     fetch_now: bool = False
+
+
+class HygrothermalConfigRequest(BaseModel):
+    operative_comp_enabled: bool
+
+
+class EnergyConfigRequest(BaseModel):
+    unit_price: Optional[float] = Field(default=None, ge=0.0, le=1000.0)
+    currency: Optional[str] = None
+    energy_unit: Optional[str] = None
+    kwh_per_m3: Optional[float] = Field(default=None, ge=5.0, le=20.0)
+    calibration_factor: Optional[float] = Field(default=None, ge=0.25, le=4.0)
+    boiler_efficiency: Optional[float] = Field(default=None, ge=0.50, le=1.15)
+
+
+class ZoneEnergyWattsRequest(BaseModel):
+    radiator_watts: int = Field(ge=100, le=15000)
+
+
+class MeterReadingRequest(BaseModel):
+    meter_value: float = Field(ge=0.0)
+
+
+class VentilationConfigRequest(BaseModel):
+    min_airing_minutes: Optional[int] = Field(default=None, ge=1, le=60)
+    remind_after_hours: Optional[int] = Field(default=None, ge=4, le=168)
+
+
+class VentilationMarkRequest(BaseModel):
+    duration_minutes: int = Field(default=5, ge=1, le=240)
 
 
 class CloudSyncSettingsRequest(BaseModel):
@@ -740,6 +771,9 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         zone_limits = {}
         heating_stats = {}
         ext_configs = {}
+        hygrothermal_map = {}
+        ventilation_map = {}
+        energy_report = None
         if skills:
             if hasattr(skills, 'get_away_status'):
                 try:
@@ -795,6 +829,27 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                     res = skills.get_all_zone_external_configs()
                     if isinstance(res, dict):
                         ext_configs = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_hygrothermal_status'):
+                try:
+                    res = skills.get_all_hygrothermal_status()
+                    if isinstance(res, dict):
+                        hygrothermal_map = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_all_ventilation_status'):
+                try:
+                    res = skills.get_all_ventilation_status()
+                    if isinstance(res, dict):
+                        ventilation_map = res
+                except Exception:
+                    pass
+            if hasattr(skills, 'get_energy_report'):
+                try:
+                    res = skills.get_energy_report()
+                    if isinstance(res, dict):
+                        energy_report = res
                 except Exception:
                     pass
 
@@ -965,6 +1020,10 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 'limits': zone_limits.get(zone_id) if isinstance(zone_limits, dict) else {'zone_id': zone_id, 'min_temp': None, 'max_temp': None, 'child_lock': False},
                 'heating_stats': heating_stats.get(zone_id) if isinstance(heating_stats, dict) else {'today_minutes': 0, 'last_24h_minutes': 0, 'week_minutes': 0},
                 'air_comfort': air_comfort,
+                'hygrothermal': hygrothermal_map.get(zone_id) if isinstance(hygrothermal_map, dict) else None,
+                'ventilation': ventilation_map.get(zone_id) if isinstance(ventilation_map, dict) else None,
+                'radiator_watts': zone_info.get('radiator_watts', 1000),
+                'energy': (energy_report.get('zones', {}).get(zone_id) if isinstance(energy_report, dict) and isinstance(energy_report.get('zones'), dict) else None),
                 'external_sensors': ext_configs.get(zone_id) if isinstance(ext_configs, dict) else None,
                 'offline': bool(
                     leader_device_id is not None
@@ -1033,6 +1092,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             'holiday_mode': holiday_status,
             'guest_mode': guest_mode,
             'insights': insights_summary,
+            'energy_summary': {k: v for k, v in energy_report.items() if k != 'zones'} if isinstance(energy_report, dict) else None,
             'active_schedule_profile': active_profile,
             'outdoor_weather': outdoor_weather,
         }
@@ -2612,6 +2672,8 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                 wall_insulation_factor=request.wall_insulation_factor,
                 ventilation_ah_threshold=request.ventilation_ah_threshold,
             )
+            if request.operative_comfort_enabled is not None:
+                skills.update_skill_config("air_comfort", {"operative_comfort_enabled": bool(request.operative_comfort_enabled)})
             if request.fetch_now:
                 res = await skills.fetch_open_meteo_weather(
                     latitude=request.latitude, longitude=request.longitude
@@ -2622,6 +2684,115 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
         except Exception as e:
             logger.error(f"Error updating outdoor weather: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/zones/{zone_id}/hygrothermal", tags=["Skills"])
+    async def set_zone_hygrothermal_config(
+        zone_id: int,
+        request: HygrothermalConfigRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Enable or disable per-zone cold-wall Operative Temperature (+0.5°C) boost."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'set_zone_operative_comp'):
+            raise HTTPException(status_code=503, detail="Hygrothermal engine not available")
+        return skills.set_zone_operative_comp(zone_id, request.operative_comp_enabled)
+
+    @app.get("/api/energy", tags=["Skills"])
+    async def get_energy_report(api_key: Optional[str] = Depends(get_api_key)):
+        """Get estimated energy consumption (kWh/m3/cost), active Watt demand, and meter calibration."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'get_energy_report'):
+            raise HTTPException(status_code=503, detail="Energy estimator not available")
+        return skills.get_energy_report(cache_seconds=0.0)
+
+    @app.post("/api/energy/config", tags=["Skills"])
+    async def update_energy_config(
+        request: EnergyConfigRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Update tariff unit price, currency, gas conversion, or boiler efficiency."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'update_energy_settings'):
+            raise HTTPException(status_code=503, detail="Energy estimator not available")
+        return skills.update_energy_settings(
+            unit_price=request.unit_price,
+            currency=request.currency,
+            energy_unit=request.energy_unit,
+            kwh_per_m3=request.kwh_per_m3,
+            calibration_factor=request.calibration_factor,
+            boiler_efficiency=request.boiler_efficiency,
+        )
+
+    @app.post("/api/energy/meter", tags=["Skills"])
+    async def record_energy_meter_reading(
+        request: MeterReadingRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Record a real utility meter reading to auto-calibrate energy estimates."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'add_meter_reading'):
+            raise HTTPException(status_code=503, detail="Energy estimator not available")
+        try:
+            return skills.add_meter_reading(request.meter_value)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/zones/{zone_id}/energy", tags=["Zones"])
+    async def set_zone_radiator_watts(
+        zone_id: int,
+        request: ZoneEnergyWattsRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Configure nominal radiator wattage (W at dT50) for a heating zone."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'set_zone_radiator_watts'):
+            raise HTTPException(status_code=503, detail="Energy estimator not available")
+        return skills.set_zone_radiator_watts(zone_id, request.radiator_watts)
+
+    @app.get("/api/ventilation", tags=["Skills"])
+    async def get_ventilation_status(api_key: Optional[str] = Depends(get_api_key)):
+        """Get air-exchange ('Sidst udluftet') tracking status across all zones."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'get_all_ventilation_status'):
+            raise HTTPException(status_code=503, detail="Ventilation tracker not available")
+        return {"zones": skills.get_all_ventilation_status()}
+
+    @app.post("/zones/{zone_id}/ventilation/aired", tags=["Zones"])
+    async def mark_zone_aired_out(
+        zone_id: int,
+        request: Optional[VentilationMarkRequest] = None,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Mark a room as aired out now and reset its ventilation reminder timer."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'mark_zone_aired'):
+            raise HTTPException(status_code=503, detail="Ventilation tracker not available")
+        dur = request.duration_minutes if request else 5
+        return skills.mark_zone_aired(zone_id, duration_minutes=dur)
+
+    @app.post("/zones/{zone_id}/ventilation/config", tags=["Zones"])
+    async def update_zone_ventilation_config(
+        zone_id: int,
+        request: VentilationConfigRequest,
+        api_key: Optional[str] = Depends(get_api_key),
+    ):
+        """Configure minimum airing minutes and reminder interval (hours) for a zone."""
+        tado_api = get_tado_api()
+        skills = getattr(tado_api, 'skills_manager', None) if tado_api else None
+        if not skills or not hasattr(skills, 'set_zone_ventilation_config'):
+            raise HTTPException(status_code=503, detail="Ventilation tracker not available")
+        return skills.set_zone_ventilation_config(
+            zone_id,
+            min_airing_minutes=request.min_airing_minutes,
+            remind_after_hours=request.remind_after_hours,
+        )
 
     @app.get("/api/skills/early_start", tags=["Skills"])
     async def get_early_start_profiles(api_key: Optional[str] = Depends(get_api_key)):
@@ -3598,7 +3769,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             zones_rows = [dict(r) for r in conn.execute(
                 """
                 SELECT zone_id, tado_zone_id, name, zone_type, window_open_time, window_rest_time,
-                       presence_mode, guest_exempt, unoccupied_temp
+                       presence_mode, guest_exempt, unoccupied_temp, radiator_watts
                 FROM zones ORDER BY zone_id ASC
                 """
             ).fetchall()]
@@ -3713,6 +3884,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                         presence_mode = COALESCE(?, presence_mode),
                         guest_exempt = COALESCE(?, guest_exempt),
                         unoccupied_temp = ?,
+                        radiator_watts = COALESCE(?, radiator_watts),
                         updated_at = CURRENT_TIMESTAMP
                     WHERE zone_id = ?
                     """,
@@ -3722,6 +3894,7 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                         z.get("presence_mode"),
                         (1 if z["guest_exempt"] else 0) if "guest_exempt" in z else None,
                         z.get("unoccupied_temp"),
+                        z.get("radiator_watts"),
                         zid,
                     ),
                 )
@@ -4005,6 +4178,23 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
                         f"tado_local_active_insights_total {ins.get('total_active', 0)}",
                     ])
 
+            if hasattr(skills, 'get_energy_report'):
+                er = skills.get_energy_report()
+                if isinstance(er, dict):
+                    lines.extend([
+                        "# HELP tado_local_active_heat_demand_watts Current active heating demand across zones",
+                        "# TYPE tado_local_active_heat_demand_watts gauge",
+                        f"tado_local_active_heat_demand_watts {er.get('active_watts', 0)}",
+                        "# HELP tado_local_energy_today_kwh Estimated heating energy consumed today",
+                        "# TYPE tado_local_energy_today_kwh gauge",
+                        f"tado_local_energy_today_kwh {er.get('today_kwh', 0.0)}",
+                    ])
+            hygro_all = skills.get_all_hygrothermal_status() if hasattr(skills, 'get_all_hygrothermal_status') else {}
+            vent_all = skills.get_all_ventilation_status() if hasattr(skills, 'get_all_ventilation_status') else {}
+        else:
+            hygro_all = {}
+            vent_all = {}
+
         lines.extend([
             "# HELP tado_local_zone_current_temperature_celsius Current room temperature",
             "# TYPE tado_local_zone_current_temperature_celsius gauge",
@@ -4016,6 +4206,10 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             "# TYPE tado_local_zone_heating_active gauge",
             "# HELP tado_local_zone_valve_opening_percent Estimated or reported valve opening percentage",
             "# TYPE tado_local_zone_valve_opening_percent gauge",
+            "# HELP tado_local_vtt_mold_index Dynamic VTT mould growth index (0-6)",
+            "# TYPE tado_local_vtt_mold_index gauge",
+            "# HELP tado_local_ventilation_hours_since_aired Hours since zone was last aired out",
+            "# TYPE tado_local_ventilation_hours_since_aired gauge",
         ])
 
         sm = tado_api.state_manager
@@ -4036,6 +4230,12 @@ def register_routes(app: FastAPI, get_tado_api, setup_state=None, start_pairing=
             lines.append(f"tado_local_zone_heating_active{{{labels}}} {1 if cur_h == 1 else 0}")
             vfields = _build_valve_fields(tado_api, zid, cur_h, st.get('current_temperature'), st.get('target_temperature'), st.get('valve_position'))
             lines.append(f"tado_local_zone_valve_opening_percent{{{labels}}} {vfields['estimated_valve_position']}")
+            hz = hygro_all.get(zid) if isinstance(hygro_all, dict) else None
+            if isinstance(hz, dict):
+                lines.append(f"tado_local_vtt_mold_index{{{labels}}} {hz.get('vtt_index', 0.0)}")
+            vz = vent_all.get(zid) if isinstance(vent_all, dict) else None
+            if isinstance(vz, dict) and vz.get('hours_since_aired') is not None:
+                lines.append(f"tado_local_ventilation_hours_since_aired{{{labels}}} {vz['hours_since_aired']}")
 
         cloud = getattr(tado_api, 'cloud_api', None)
         if cloud and getattr(cloud, 'rate_limit', None) and getattr(cloud.rate_limit, 'granted_calls', None):

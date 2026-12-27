@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.4.0</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.5.0</span>
             </div>
         </footer>
     </div>
@@ -1418,7 +1418,25 @@
                     return jsonResp({ ok: true });
                 }
                 if (p === '/api/backup') {
-                    return jsonResp({ backup_version: 1, exported_at: new Date().toISOString(), server_version: '2.4.0', zones: mockState.zones, schedules: [], schedule_profiles: mockState.profiles, skills: mockState.skills });
+                    return jsonResp({ backup_version: 1, exported_at: new Date().toISOString(), server_version: '2.5.0', zones: mockState.zones, schedules: [], schedule_profiles: mockState.profiles, skills: mockState.skills });
+                }
+                if (p === '/api/energy' || p === '/api/energy/config') {
+                    return jsonResp({
+                        active_watts: 1450,
+                        total_radiator_watts: 6000,
+                        today_kwh: 11.4,
+                        last_24h_kwh: 13.8,
+                        week_kwh: 74.2,
+                        today_m3: 1.09,
+                        week_m3: 7.07,
+                        today_cost: 17.1,
+                        week_cost: 111.3,
+                        settings: { unit_price: 1.5, currency: 'DKK', energy_unit: 'kWh', kwh_per_m3: 10.5, calibration_factor: 1.0, boiler_efficiency: 0.90, meter_readings: [] },
+                        zones: {}
+                    });
+                }
+                if (p.match(/^\/zones\/\d+\/ventilation\/aired$/)) {
+                    return jsonResp({ ok: true, status: 'fresh', hours_since_aired: 0, aired_count_today: 1 });
                 }
                 return jsonResp({ ok: true });
             };
@@ -1492,6 +1510,7 @@
         let currentAwayStatus = null;
         let currentHolidayStatus = null;
         let latestInsights = null;
+        let energySummary = null;
         let cloudBudgetData = null;
         let expandedZoneId = null;
         let activeFilter = 'all';
@@ -1603,6 +1622,9 @@
                 if (data.insights) {
                     latestInsights = data.insights;
                 }
+                if (data.energy_summary) {
+                    energySummary = data.energy_summary;
+                }
                 if (data.away_mode || data.holiday_mode || data.guest_mode) {
                     currentAwayStatus = data.away_mode || currentAwayStatus || {};
                     if (data.guest_mode && typeof data.guest_mode.enabled === 'boolean') {
@@ -1689,6 +1711,11 @@
             }
             if (currentAwayStatus && currentAwayStatus.guest_mode) {
                 parts.push('🛏️ Guest Mode');
+            }
+            if (energySummary && typeof energySummary.today_kwh === 'number') {
+                const aw = energySummary.active_watts ? `${energySummary.active_watts} W · ` : '';
+                const cur = energySummary.settings && energySummary.settings.currency ? energySummary.settings.currency : 'DKK';
+                parts.push(`⚡ ${aw}${energySummary.today_kwh.toFixed(1)} kWh (${Number(energySummary.today_cost || 0).toFixed(0)} ${cur})`);
             }
             if (statusData && statusData.cloud_api) {
                 const c = statusData.cloud_api;
@@ -1830,6 +1857,8 @@
                     hintHtml = `<div class="room-hint" style="color:var(--m3-cool);font-weight:600;">Cooling to ${Number(target).toFixed(1)}°</div>`;
                 } else if (ac.mold_risk === 'high') {
                     hintHtml = `<div class="room-hint alert">⚠️ High mold risk (${hum}%)</div>`;
+                } else if (zone.ventilation && zone.ventilation.status === 'overdue') {
+                    hintHtml = `<div class="room-hint" style="color:var(--m3-warning);font-weight:600;">🌬️ Air out (${Math.round(zone.ventilation.hours_since_aired || 0)}h ago)</div>`;
                 } else if (!zone.local_schedule_enabled) {
                     hintHtml = `<div class="room-hint tado">Tado Server</div>`;
                 } else if (st.battery_low) {
@@ -2258,7 +2287,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            const verStr = (statusData && statusData.version) ? statusData.version : '2.4.0';
+            const verStr = (statusData && statusData.version) ? statusData.version : '2.5.0';
             openSheet('menu', `Tado Local v${verStr}`, 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             const hs = latestInsights && typeof latestInsights.health_score === 'number' ? latestInsights.health_score : (statusData && typeof statusData.health_score === 'number' ? statusData.health_score : 100);
@@ -2281,6 +2310,9 @@
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openBalancingSheet()">
                         <span>⚖️ Radiator Balance &amp; Flow Analysis</span><span>→</span>
+                    </button>
+                    <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openEnergySheet()">
+                        <span>🔋 Energy, Costs &amp; Radiator Watts</span><span>→</span>
                     </button>
                     <button class="m3-btn-outlined" style="justify-content:space-between;padding:12px 16px;" onclick="openSkillsSheet()">
                         <span>⚡ Skills &amp; Diagnostics (Early Start, Optimal Stop, Air Comfort)</span><span>→</span>
@@ -3123,12 +3155,61 @@
                                         ${ac.ventilation_advisable === true ? ' · 🪟 Venting advisable' : (ac.ventilation_advisable === false ? ' · Damper outside' : '')}
                                     </div>
                                 ` : ''}
+                                ${zone.hygrothermal ? `
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant); margin-top:2px;">
+                                        VTT Index: <strong>${Number(zone.hygrothermal.vtt_index || 0).toFixed(2)}/6</strong> (${escapeHtml(zone.hygrothermal.vtt_risk || 'low')})${zone.hygrothermal.operative_temp !== null && zone.hygrothermal.operative_temp !== undefined ? ` · T_op: ${zone.hygrothermal.operative_temp}°C${zone.hygrothermal.operative_boost_c > 0 ? ` (+${zone.hygrothermal.operative_boost_c}°)` : ''}` : ''}
+                                    </div>
+                                ` : ''}
                             </div>
                             <select id="room-win-timeout" class="m3-select m3-input-sm" onchange="saveRoomWindowTimeout(${zone.zone_id}, this.value)">
                                 ${[5, 10, 15, 20, 30, 45, 60].map(m => `<option value="${m}" ${(zone.window_open_time || 30)===m?'selected':''}>${m} min</option>`).join('')}
                             </select>
                         </div>
+                        <div class="sheet-row" style="margin-top:6px;">
+                            <div>
+                                <div style="font-size:12.5px; font-weight:600;">Cold-Wall Operative Boost (+0.5°C T_op)</div>
+                                <div style="font-size:11px; color:var(--m3-on-surface-variant);">Compensate slightly when exterior walls feel chilly.</div>
+                            </div>
+                            <label class="m3-switch">
+                                <input type="checkbox" ${(zone.hygrothermal && zone.hygrothermal.operative_comp_enabled) ? 'checked' : ''} onchange="toggleZoneOperativeComp(${zone.zone_id}, this.checked)">
+                                <span class="m3-switch-track"></span>
+                            </label>
+                        </div>
                     </div>
+
+                    <div class="sheet-section">
+                        <div class="sheet-row">
+                            <div>
+                                <div style="font-weight:700;">🌬️ Air Exchange ("Sidst udluftet")</div>
+                                <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">
+                                    ${(zone.ventilation && zone.ventilation.hours_since_aired !== null && zone.ventilation.hours_since_aired !== undefined)
+                                        ? `Last aired ${zone.ventilation.hours_since_aired}h ago · ${zone.ventilation.aired_count_today || 0}× today`
+                                        : 'No window airing recorded yet'}
+                                </div>
+                            </div>
+                            <button class="m3-btn-tonal" style="padding:6px 12px;font-size:12px;" onclick="markZoneAiredNow(${zone.zone_id})">🌬️ Mark Aired</button>
+                        </div>
+                        <div class="sheet-row">
+                            <span>Reminder threshold</span>
+                            <select class="m3-select m3-input-sm" onchange="saveZoneVentilationConfig(${zone.zone_id}, parseInt(this.value, 10))">
+                                ${[12, 24, 36, 48, 72].map(h => `<option value="${h}" ${((zone.ventilation && zone.ventilation.remind_after_hours) || 24)===h?'selected':''}>Every ${h}h</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+
+                    ${(zone.zone_type || 'HEATING') === 'HEATING' ? `
+                        <div class="sheet-section">
+                            <div class="sheet-row">
+                                <div>
+                                    <div style="font-weight:700;">🔋 Radiator Power &amp; Energy</div>
+                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">${zone.energy ? `Active ${zone.energy.active_watts || 0}W · Today ${zone.energy.today_kwh} kWh (${zone.energy.today_cost} ${escapeHtml(zone.energy.currency || 'DKK')})` : 'Estimated from valve opening'}</div>
+                                </div>
+                                <select class="m3-select m3-input-sm" onchange="saveZoneRadiatorWatts(${zone.zone_id}, parseInt(this.value, 10))">
+                                    ${[500, 800, 1000, 1200, 1500, 1800, 2000, 2500, 3000].map(w => `<option value="${w}" ${(zone.radiator_watts || 1000)===w?'selected':''}>${w} W</option>`).join('')}
+                                </select>
+                            </div>
+                        </div>
+                    ` : ''}
 
                     ${(zone.zone_type || 'HEATING') === 'HEATING' ? `
                         <div class="sheet-section">
@@ -3468,6 +3549,16 @@
                                     <option value="0.70" ${Math.abs(fRsi-0.70)<0.03?'selected':''}>0.70 (Standard)</option>
                                     <option value="0.85" ${Math.abs(fRsi-0.85)<0.03?'selected':''}>0.85 (Well Insulated)</option>
                                 </select>
+                            </div>
+                            <div class="sheet-row">
+                                <div>
+                                    <div>Operative Comfort Boost (T_op)</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Add up to +0.5°C when cold walls lower radiant warmth.</div>
+                                </div>
+                                <label class="m3-switch">
+                                    <input type="checkbox" ${cfg.operative_comfort_enabled ? 'checked' : ''} onchange="updateSkillConfigParam('${k}', 'operative_comfort_enabled', this.checked)">
+                                    <span class="m3-switch-track"></span>
+                                </label>
                             </div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-size:12px;">
                                 <span>Outdoor:</span>
@@ -4385,6 +4476,165 @@
                 showSuccess(`Restored ${result.restored?.schedules || 0} schedules, ${result.restored?.profiles || 0} profiles`);
             } catch (e) { showError('Restore error: ' + e.message); }
             finally { if (event.target) event.target.value = ''; }
+        }
+
+        async function openEnergySheet() {
+            openSheet('energy', 'Consumption, Watts & Calibration', '🔋 Energy & Radiator Watts', () => openEnergySheet());
+            const body = document.getElementById('sheet-body');
+            body.innerHTML = '<div style="text-align:center; padding:30px; color:var(--m3-on-surface-variant);">Calculating energy &amp; consumption…</div>';
+            try {
+                const res = await fetch('/api/energy');
+                const data = await res.json();
+                const s = data.settings || {};
+                const cur = escapeHtml(s.currency || 'DKK');
+                const zEntries = Object.values(data.zones || {});
+                body.innerHTML = `
+                    <div class="stats-mini-grid">
+                        <div class="stat-mini-card"><div class="stat-mini-label">Active Demand</div><div class="stat-mini-val">${data.active_watts || 0} W</div></div>
+                        <div class="stat-mini-card"><div class="stat-mini-label">Today Est.</div><div class="stat-mini-val">${Number(data.today_kwh || 0).toFixed(1)} kWh (${Number(data.today_cost || 0).toFixed(1)} ${cur})</div></div>
+                    </div>
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">Tariff &amp; Calibration (7d: ${Number(data.week_kwh || 0).toFixed(1)} kWh · ${Number(data.week_cost || 0).toFixed(0)} ${cur})</div>
+                        <div class="sheet-row">
+                            <span>Price per ${escapeHtml(s.energy_unit || 'kWh')}</span>
+                            <div style="display:flex; gap:6px; align-items:center;">
+                                <input id="en-price" type="number" step="0.05" value="${s.unit_price ?? 1.5}" class="m3-input m3-input-sm" style="width:80px;">
+                                <input id="en-currency" type="text" value="${cur}" class="m3-input m3-input-sm" style="width:62px;">
+                            </div>
+                        </div>
+                        <div class="sheet-row">
+                            <span>Unit &amp; Gas conversion</span>
+                            <div style="display:flex; gap:6px; align-items:center;">
+                                <select id="en-unit" class="m3-select m3-input-sm">
+                                    <option value="kWh" ${(s.energy_unit || 'kWh')==='kWh'?'selected':''}>kWh</option>
+                                    <option value="m3" ${s.energy_unit==='m3'?'selected':''}>m³ Gas</option>
+                                </select>
+                                <input id="en-kwh-m3" type="number" step="0.1" value="${s.kwh_per_m3 ?? 10.5}" class="m3-input m3-input-sm" style="width:72px;" title="kWh per m3">
+                            </div>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                            <span style="font-size:12px; color:var(--m3-on-surface-variant);">Meter factor: <strong>${s.calibration_factor ?? 1.0}×</strong></span>
+                            <button class="m3-btn-filled" onclick="saveEnergyConfig()">Save Tariff</button>
+                        </div>
+                    </div>
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">Meter Reading Calibration</div>
+                        <div style="font-size:12px; color:var(--m3-on-surface-variant);">Enter readings from your heat or gas meter twice (spaced apart) to auto-calibrate estimates.</div>
+                        <div style="display:flex; gap:8px;">
+                            <input id="en-meter-val" type="number" step="0.1" placeholder="Current meter reading" class="m3-input" style="flex:1;">
+                            <button class="m3-btn-tonal" onclick="recordMeterReading()">Log Reading</button>
+                        </div>
+                    </div>
+                    <div class="sheet-section">
+                        <div style="font-weight:700;">Per-Room Radiator Power &amp; Usage</div>
+                        ${zEntries.map(ze => `
+                            <div class="sheet-row" style="padding:6px 0; border-bottom:1px solid var(--m3-outline-variant);">
+                                <div>
+                                    <strong>${escapeHtml(ze.zone_name)}</strong>
+                                    <div style="font-size:11.5px; color:var(--m3-on-surface-variant);">Now ${ze.active_watts}W · Today ${ze.today_kwh} kWh · 7d ${ze.week_kwh} kWh (${ze.week_cost} ${cur})</div>
+                                </div>
+                                <select class="m3-select m3-input-sm" onchange="saveZoneRadiatorWatts(${ze.zone_id}, parseInt(this.value, 10)).then(openEnergySheet)">
+                                    ${[500, 800, 1000, 1200, 1500, 1800, 2000, 2500, 3000].map(w => `<option value="${w}" ${ze.radiator_watts===w?'selected':''}>${w} W</option>`).join('')}
+                                </select>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+            } catch (e) {
+                body.innerHTML = `<div style="color:var(--m3-danger);">Failed loading energy report: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        async function saveEnergyConfig() {
+            try {
+                const res = await fetch('/api/energy/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        unit_price: parseFloat(document.getElementById('en-price')?.value || '1.5'),
+                        currency: document.getElementById('en-currency')?.value || 'DKK',
+                        energy_unit: document.getElementById('en-unit')?.value || 'kWh',
+                        kwh_per_m3: parseFloat(document.getElementById('en-kwh-m3')?.value || '10.5')
+                    })
+                });
+                if (!res.ok) throw new Error('Failed updating energy settings');
+                await loadZones();
+                showSuccess('Energy settings saved');
+                await openEnergySheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function recordMeterReading() {
+            const raw = document.getElementById('en-meter-val')?.value;
+            if (!raw) { showError('Enter a meter reading first'); return; }
+            try {
+                const res = await fetch('/api/energy/meter', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ meter_value: parseFloat(raw) })
+                });
+                if (!res.ok) throw new Error('Could not record meter reading');
+                const d = await res.json();
+                showSuccess(d.calibrated ? `Calibrated! New factor: ${d.calibration_factor}×` : 'Meter reading recorded (add another later to calibrate)');
+                await openEnergySheet();
+            } catch (e) { showError(e.message); }
+        }
+
+        async function saveZoneRadiatorWatts(zoneId, watts) {
+            try {
+                const res = await fetch(`/zones/${zoneId}/energy`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ radiator_watts: watts })
+                });
+                if (res.ok) {
+                    await loadZones();
+                    showSuccess(`Saved ${watts} W for room`);
+                }
+            } catch (e) { showError(e.message); }
+        }
+
+        async function markZoneAiredNow(zoneId) {
+            try {
+                const res = await fetch(`/zones/${zoneId}/ventilation/aired`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ duration_minutes: 5 })
+                });
+                if (res.ok) {
+                    await loadZones();
+                    if (activeSheetType === 'room' && activeSheetZoneId === zoneId) renderRoomSheetBody();
+                    showSuccess('Marked room as freshly aired out');
+                }
+            } catch (e) { showError(e.message); }
+        }
+
+        async function saveZoneVentilationConfig(zoneId, remindHours) {
+            try {
+                const res = await fetch(`/zones/${zoneId}/ventilation/config`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ remind_after_hours: remindHours })
+                });
+                if (res.ok) {
+                    await loadZones();
+                    showSuccess(`Airing reminder set to every ${remindHours}h`);
+                }
+            } catch (e) { showError(e.message); }
+        }
+
+        async function toggleZoneOperativeComp(zoneId, enabled) {
+            try {
+                const res = await fetch(`/zones/${zoneId}/hygrothermal`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ operative_comp_enabled: !!enabled })
+                });
+                if (res.ok) {
+                    await loadZones();
+                    showSuccess(`Operative T_op boost ${enabled ? 'enabled' : 'disabled'}`);
+                }
+            } catch (e) { showError(e.message); }
         }
 
         // Initialize theme and check bridge pairing / Test Mode after all state is declared

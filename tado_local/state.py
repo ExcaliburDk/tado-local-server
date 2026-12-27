@@ -129,7 +129,7 @@ class DeviceStateManager:
                    z.window_open_time, z.window_rest_time, z.zone_type,
                    z.cloud_valve_position, z.cloud_valve_updated_at,
                    z.presence_mode, z.presence_updated_at,
-                   z.guest_exempt, z.unoccupied_temp
+                   z.guest_exempt, z.unoccupied_temp, z.radiator_watts
             FROM zones z
             LEFT JOIN devices d ON z.leader_device_id = d.device_id
             ORDER BY z.order_id, z.name
@@ -138,7 +138,7 @@ class DeviceStateManager:
         for zone_id, name, leader_device_id, order_id, leader_serial, leader_type, tado_zone_id, is_circuit_driver, \
                 uuid_val, window_open_time, window_rest_time, zone_type, \
                 cloud_valve_position, cloud_valve_updated_at, \
-                presence_mode, presence_updated_at, guest_exempt, unoccupied_temp in cursor.fetchall():
+                presence_mode, presence_updated_at, guest_exempt, unoccupied_temp, radiator_watts in cursor.fetchall():
             self.zone_cache[zone_id] = {
                 'zone_id': zone_id,
                 'name': name,
@@ -158,6 +158,7 @@ class DeviceStateManager:
                 'presence_updated_at': presence_updated_at,
                 'guest_exempt': bool(guest_exempt),
                 'unoccupied_temp': unoccupied_temp,
+                'radiator_watts': int(radiator_watts) if radiator_watts is not None else 1000,
             }
 
         conn.close()

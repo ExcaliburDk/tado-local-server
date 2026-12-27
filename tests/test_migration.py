@@ -32,7 +32,7 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     conn = sqlite3.connect(db_file)
     cur = conn.execute("PRAGMA user_version")
     ver = cur.fetchone()[0]
-    assert ver == 11
+    assert ver == 12
 
     # Check uuid and cloud_valve_position columns exist and populated
     cur = conn.execute("PRAGMA table_info(zones)")
@@ -42,6 +42,7 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     assert 'cloud_valve_updated_at' in cols
     assert 'presence_mode' in cols
     assert 'guest_exempt' in cols
+    assert 'radiator_watts' in cols
 
     cur = conn.execute("SELECT zone_id, uuid FROM zones ORDER BY zone_id")
     rows = cur.fetchall()
@@ -61,6 +62,10 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     assert 'zone_valve_exercise' in tables
     assert 'zone_external_sensors' in tables
     assert 'insight_history' in tables
+    assert 'zone_hygrothermal_state' in tables
+    assert 'energy_settings' in tables
+    assert 'energy_meter_readings' in tables
+    assert 'zone_ventilation_state' in tables
 
     cur = conn.execute("PRAGMA table_info(zone_manual_overrides)")
     ov_cols = [r[1] for r in cur.fetchall()]

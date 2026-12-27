@@ -105,6 +105,7 @@ DEFAULT_SKILLS_META = {
             "outdoor_temp": None,
             "outdoor_humidity": None,
             "outdoor_updated_at": None,
+            "operative_comfort_enabled": False,
         },
     },
     SKILL_CARE_PROTECT: {
@@ -156,6 +157,8 @@ class SkillsManager:
         self._ext_window_states: Dict[int, bool] = {}
         self._ext_temp_cooldown: Dict[int, float] = {}
         self._open_meteo_last_attempt: float = 0.0
+        self._energy_report_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._vent_open_at: Dict[int, float] = {}
 
         self._ensure_default_skills()
 
@@ -210,11 +213,61 @@ class SkillsManager:
             "ALTER TABLE zone_external_sensors ADD COLUMN valve_target_c REAL",
             "ALTER TABLE zone_thermal_profiles ADD COLUMN cooling_rate_c_per_hour REAL NOT NULL DEFAULT 0.5",
             "ALTER TABLE zone_thermal_profiles ADD COLUMN cooling_sample_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE zones ADD COLUMN radiator_watts INTEGER NOT NULL DEFAULT 1000",
         ):
             try:
                 conn.execute(stmt)
             except sqlite3.OperationalError:
                 pass
+        for ddl in (
+            """
+            CREATE TABLE IF NOT EXISTS zone_hygrothermal_state (
+                zone_id INTEGER PRIMARY KEY,
+                vtt_index REAL NOT NULL DEFAULT 0.0,
+                vtt_dry_hours REAL NOT NULL DEFAULT 0.0,
+                last_rh_surf REAL,
+                last_wall_temp REAL,
+                last_updated_ts REAL,
+                operative_comp_enabled BOOLEAN NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS energy_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                unit_price REAL NOT NULL DEFAULT 1.5,
+                currency TEXT NOT NULL DEFAULT 'DKK',
+                energy_unit TEXT NOT NULL DEFAULT 'kWh',
+                kwh_per_m3 REAL NOT NULL DEFAULT 10.5,
+                calibration_factor REAL NOT NULL DEFAULT 1.0,
+                boiler_efficiency REAL NOT NULL DEFAULT 0.90,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS energy_meter_readings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reading_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                meter_value REAL NOT NULL,
+                energy_unit TEXT NOT NULL DEFAULT 'kWh',
+                estimated_kwh_cumulative REAL NOT NULL DEFAULT 0.0,
+                applied_factor REAL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS zone_ventilation_state (
+                zone_id INTEGER PRIMARY KEY,
+                last_aired_at TIMESTAMP,
+                last_aired_duration_minutes INTEGER NOT NULL DEFAULT 0,
+                aired_count_today INTEGER NOT NULL DEFAULT 0,
+                aired_count_date TEXT,
+                min_airing_minutes INTEGER NOT NULL DEFAULT 3,
+                remind_after_hours INTEGER NOT NULL DEFAULT 24,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ):
+            conn.execute(ddl)
         return conn
 
     def _ensure_default_skills(self):
@@ -431,6 +484,7 @@ class SkillsManager:
             "open_duration": open_duration,
         }
         self.window_open_timestamps[zone_id] = time.time()
+        self._vent_open_at.setdefault(zone_id, self.window_open_timestamps[zone_id])
 
         # Update state manager window status to 1 (Open)
         if self.api and self.api.state_manager:
@@ -487,7 +541,11 @@ class SkillsManager:
     async def restore_open_window(self, zone_id: int):
         """Restore heating after window is closed or timer elapsed."""
         saved = self.window_saved_states.pop(zone_id, None)
-        self.window_open_timestamps.pop(zone_id, None)
+        opened_at = self.window_open_timestamps.pop(zone_id, None)
+        vent_opened = self._vent_open_at.pop(zone_id, opened_at)
+        if vent_opened is not None:
+            elapsed_m = max(1, int(round((time.time() - float(vent_opened)) / 60.0)))
+            self.maybe_record_window_airing(zone_id, elapsed_m)
         task = self.window_timers.pop(zone_id, None)
         if task and not task.done():
             task.cancel()
@@ -1955,8 +2013,198 @@ class SkillsManager:
             "comfort_level": comfort_level,
         }
 
+    # -------------------------------------------------------------------------
+    # Feature 7: Dynamic VTT Mould Index [0..6] & Operative Temperature (T_op)
+    # -------------------------------------------------------------------------
+
+    def get_zone_hygrothermal_status(self, zone_id: int) -> Dict[str, Any]:
+        """Return persisted VTT Mould Index [0..6], dry hours, and operative boost state."""
+        skill = self.get_skill(SKILL_AIR_COMFORT)
+        global_op = bool((skill or {}).get("config", {}).get("operative_comfort_enabled", False))
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM zone_hygrothermal_state WHERE zone_id = ?", (zone_id,)
+            ).fetchone()
+            if row:
+                vtt = round(float(row["vtt_index"] or 0.0), 3)
+                zone_op = bool(row["operative_comp_enabled"])
+                eff_op = global_op or zone_op
+                return {
+                    "zone_id": zone_id,
+                    "vtt_index": vtt,
+                    "vtt_dry_hours": round(float(row["vtt_dry_hours"] or 0.0), 1),
+                    "vtt_risk": (
+                        "critical" if vtt >= 3.0 else ("high" if vtt >= 2.0 else ("moderate" if vtt >= 1.0 else "low"))
+                    ),
+                    "wall_surface_temp": float(row["last_wall_temp"]) if row["last_wall_temp"] is not None else None,
+                    "wall_surface_humidity": float(row["last_rh_surf"]) if row["last_rh_surf"] is not None else None,
+                    "last_updated_ts": row["last_updated_ts"],
+                    "operative_comp_enabled": zone_op,
+                    "operative_effective": eff_op,
+                    "operative_temp": None,
+                    "operative_boost_c": 0.0,
+                }
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+        return {
+            "zone_id": zone_id,
+            "vtt_index": 0.0,
+            "vtt_dry_hours": 0.0,
+            "vtt_risk": "low",
+            "wall_surface_temp": None,
+            "wall_surface_humidity": None,
+            "last_updated_ts": None,
+            "operative_comp_enabled": False,
+            "operative_effective": global_op,
+            "operative_temp": None,
+            "operative_boost_c": 0.0,
+        }
+
+    def set_zone_operative_comp(self, zone_id: int, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable per-zone cold-wall Operative Temp (+0.5°C) boost."""
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_hygrothermal_state (zone_id, operative_comp_enabled, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    operative_comp_enabled = excluded.operative_comp_enabled,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, 1 if enabled else 0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_zone_hygrothermal_status(zone_id)
+
+    def update_zone_hygrothermal(
+        self,
+        zone_id: int,
+        indoor_temp: Optional[float],
+        indoor_humidity: Optional[float],
+        outdoor_temp: Optional[float] = None,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Update dynamic VTT Mould Growth Index [0..6] and Operative Temperature T_op for a zone.
+        Short shower spikes accumulate negligible VTT growth and reset on drying, while
+        sustained condensation on cold walls grows the index toward 1..6.
+        """
+        cur = self.get_zone_hygrothermal_status(zone_id)
+        if indoor_temp is None or indoor_humidity is None:
+            return cur
+
+        skill = self.get_skill(SKILL_AIR_COMFORT)
+        cfg = (skill or {}).get("config", {})
+        f_rsi = float(cfg.get("wall_insulation_factor", 0.70))
+        eff_out = outdoor_temp if outdoor_temp is not None else cfg.get("outdoor_temp")
+        wall_info = self.calculate_cold_wall_surface(indoor_temp, indoor_humidity, eff_out, f_rsi=f_rsi)
+        t_wall = wall_info.get("wall_surface_temp")
+        rh_surf = wall_info.get("wall_surface_humidity")
+
+        t_air = float(indoor_temp)
+        if t_wall is not None:
+            mrt = 0.3 * float(t_wall) + 0.7 * t_air
+            t_op = round(0.5 * t_air + 0.5 * mrt, 1)
+            deficit = max(0.0, t_air - t_op)
+            op_boost = min(0.5, round(deficit * 2.0) / 2.0) if cur["operative_effective"] and deficit >= 0.3 else 0.0
+        else:
+            t_op = round(t_air, 1)
+            op_boost = 0.0
+
+        ts = float(now_ts) if now_ts is not None else time.time()
+        last_ts = cur.get("last_updated_ts")
+        dt_hours = min(6.0, max(0.0, (ts - float(last_ts)) / 3600.0)) if last_ts is not None else 0.0
+
+        vtt = float(cur["vtt_index"])
+        dry_hours = float(cur["vtt_dry_hours"])
+
+        if t_wall is not None and rh_surf is not None and dt_hours > 0.0:
+            rh_crit = 80.0 if t_wall >= 20.0 else min(100.0, 80.0 + (20.0 - float(t_wall)))
+            if float(t_wall) > 0.0 and float(rh_surf) >= rh_crit:
+                dry_hours = 0.0
+                excess = (float(rh_surf) - rh_crit) / max(1.0, 100.0 - rh_crit)
+                temp_factor = min(1.0, float(t_wall) / 20.0)
+                vtt = min(6.0, vtt + 0.08 * excess * temp_factor * dt_hours)
+            else:
+                dry_hours += dt_hours
+                if dry_hours >= 24.0:
+                    vtt = max(0.0, vtt - 0.015 * dt_hours)
+                elif dry_hours >= 6.0:
+                    vtt = max(0.0, vtt - 0.004 * dt_hours)
+
+        vtt = round(vtt, 3)
+        dry_hours = round(dry_hours, 2)
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_hygrothermal_state (
+                    zone_id, vtt_index, vtt_dry_hours, last_rh_surf, last_wall_temp,
+                    last_updated_ts, operative_comp_enabled, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    vtt_index = excluded.vtt_index,
+                    vtt_dry_hours = excluded.vtt_dry_hours,
+                    last_rh_surf = excluded.last_rh_surf,
+                    last_wall_temp = excluded.last_wall_temp,
+                    last_updated_ts = excluded.last_updated_ts,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    zone_id,
+                    vtt,
+                    dry_hours,
+                    rh_surf,
+                    t_wall,
+                    ts,
+                    1 if cur["operative_comp_enabled"] else 0,
+                ),
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        return {
+            "zone_id": zone_id,
+            "vtt_index": vtt,
+            "vtt_dry_hours": dry_hours,
+            "vtt_risk": (
+                "critical" if vtt >= 3.0 else ("high" if vtt >= 2.0 else ("moderate" if vtt >= 1.0 else "low"))
+            ),
+            "wall_surface_temp": t_wall,
+            "wall_surface_humidity": rh_surf,
+            "last_updated_ts": ts,
+            "operative_comp_enabled": cur["operative_comp_enabled"],
+            "operative_effective": cur["operative_effective"],
+            "operative_temp": t_op,
+            "operative_boost_c": op_boost,
+        }
+
+    def get_all_hygrothermal_status(self) -> Dict[int, Dict[str, Any]]:
+        """Evaluate/return hygrothermal VTT + T_op metrics for all known zones."""
+        res: Dict[int, Dict[str, Any]] = {}
+        if not self.api or not getattr(self.api, "state_manager", None):
+            return res
+        for zid, zinfo in self.api.state_manager.zone_cache.items():
+            lid = zinfo.get("leader_device_id")
+            st = self.api.state_manager.get_current_state(lid) if lid else {}
+            res[zid] = self.update_zone_hygrothermal(
+                zid,
+                st.get("current_temperature") if isinstance(st, dict) else None,
+                st.get("humidity") if isinstance(st, dict) else None,
+            )
+        return res
+
     def get_all_air_comfort(self) -> Dict[int, Dict[str, Any]]:
-        """Get air comfort metrics for all zones (empty when skill is disabled)."""
+        """Get air comfort + VTT hygrothermal metrics for all zones (empty when skill is disabled)."""
         results = {}
         if not self.is_skill_enabled(SKILL_AIR_COMFORT):
             return results
@@ -1971,6 +2219,11 @@ class SkillsManager:
             eval_data = self.evaluate_zone_air_comfort(temp, hum)
             if eval_data is None:
                 continue
+            hygro = self.update_zone_hygrothermal(zone_id, temp, hum)
+            eval_data["vtt_index"] = hygro.get("vtt_index", 0.0)
+            eval_data["vtt_risk"] = hygro.get("vtt_risk", "low")
+            eval_data["operative_temp"] = hygro.get("operative_temp")
+            eval_data["operative_boost_c"] = hygro.get("operative_boost_c", 0.0)
             eval_data["zone_id"] = zone_id
             eval_data["zone_name"] = zinfo.get("name", f"Zone {zone_id}")
             results[zone_id] = eval_data
@@ -2224,13 +2477,19 @@ class SkillsManager:
                         f"No fresh update for {stale_hours:.1f}h (4h staleness guard).",
                     )
 
-        # 3. Air Comfort & Mold Risk (deduplicated per zone: mold + ventilation merged)
+        # 3. Air Comfort & VTT Mold Risk (deduplicated per zone: mold + ventilation merged)
         air_map = self.get_all_air_comfort()
         for zid, ac in air_map.items():
             mr = ac.get("mold_risk")
-            if mr in ("high", "moderate"):
-                sev = "high" if mr == "high" else "medium"
+            vtt_val = ac.get("vtt_index", 0.0)
+            vtt_risk = ac.get("vtt_risk", "low")
+            if mr in ("high", "moderate") or vtt_risk in ("moderate", "high", "critical"):
+                sev = (
+                    "critical" if vtt_risk == "critical"
+                    else ("high" if (mr == "high" or vtt_risk == "high") else "medium")
+                )
                 zname = ac.get("zone_name") or f"Zone {zid}"
+                vtt_txt = f" · VTT {vtt_val:.2f}/6" if vtt_val > 0 else ""
                 _add(
                     f"mold_risk:{zid}",
                     zid,
@@ -2238,8 +2497,26 @@ class SkillsManager:
                     "mold_risk",
                     sev,
                     f"Humidity & mold risk: {zname}",
-                    f"Humidity {ac.get('humidity')}%, dew point {ac.get('dew_point')}°C — {ac.get('recommendation_label', mr)}",
+                    f"Humidity {ac.get('humidity')}%, dew point {ac.get('dew_point')}°C{vtt_txt} — {ac.get('recommendation_label', mr)}",
                 )
+
+        # 3b. Ventilation overdue tracker ("Sidst udluftet")
+        try:
+            for zid, vst in self.get_all_ventilation_status(now=now_dt).items():
+                if vst.get("status") == "overdue" and vst.get("hours_since_aired") is not None:
+                    zname = vst.get("zone_name") or f"Zone {zid}"
+                    hrs = vst["hours_since_aired"]
+                    _add(
+                        f"ventilation_overdue:{zid}",
+                        zid,
+                        zname,
+                        "ventilation_overdue",
+                        "low",
+                        f"Fresh air needed: {zname}",
+                        f"Last aired {hrs:.0f}h ago (threshold {vst.get('remind_after_hours', 24)}h).",
+                    )
+        except Exception:
+            pass
 
         # 4. Hydraulic Balance (slow flow rooms)
         try:
@@ -3440,10 +3717,17 @@ class SkillsManager:
                     await asyncio.sleep(delay_s)
                 if self._ext_window_states.get(zone_id) != target_open:
                     return
-                if target_open and zone_id not in self.window_saved_states:
-                    await self.trigger_open_window(zone_id, device_id or 0, device_info)
-                elif not target_open and zone_id in self.window_saved_states:
-                    await self.restore_open_window(zone_id)
+                if target_open:
+                    self._vent_open_at.setdefault(zone_id, time.time())
+                    if zone_id not in self.window_saved_states:
+                        await self.trigger_open_window(zone_id, device_id or 0, device_info)
+                elif not target_open:
+                    opened_ts = self._vent_open_at.pop(zone_id, None)
+                    if zone_id in self.window_saved_states:
+                        await self.restore_open_window(zone_id)
+                    elif opened_ts is not None:
+                        elapsed_m = max(1, int(round((time.time() - float(opened_ts)) / 60.0)))
+                        self.maybe_record_window_airing(zone_id, elapsed_m)
             except asyncio.CancelledError:
                 pass
 
@@ -3630,3 +3914,513 @@ class SkillsManager:
             "cloud_written": cloud_written,
             "sensor": sensor_name or cfg["ext_temp_sensor"],
         }
+
+    # -------------------------------------------------------------------------
+    # Feature 9: Energy & Consumption Estimator + Watt Demand
+    # -------------------------------------------------------------------------
+
+    def get_energy_settings(self) -> Dict[str, Any]:
+        """Return energy pricing, radiator conversion factors, and meter calibration."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute("SELECT * FROM energy_settings WHERE id = 1").fetchone()
+            readings = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, reading_at, meter_value, energy_unit, estimated_kwh_cumulative, applied_factor FROM energy_meter_readings ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+            ]
+            if row:
+                return {
+                    "unit_price": float(row["unit_price"]),
+                    "currency": row["currency"] or "DKK",
+                    "energy_unit": row["energy_unit"] or "kWh",
+                    "kwh_per_m3": float(row["kwh_per_m3"] or 10.5),
+                    "calibration_factor": float(row["calibration_factor"] or 1.0),
+                    "boiler_efficiency": float(row["boiler_efficiency"] or 0.90),
+                    "updated_at": row["updated_at"],
+                    "meter_readings": readings,
+                }
+        except sqlite3.OperationalError:
+            readings = []
+        finally:
+            conn.close()
+        return {
+            "unit_price": 1.5,
+            "currency": "DKK",
+            "energy_unit": "kWh",
+            "kwh_per_m3": 10.5,
+            "calibration_factor": 1.0,
+            "boiler_efficiency": 0.90,
+            "updated_at": None,
+            "meter_readings": readings,
+        }
+
+    def update_energy_settings(
+        self,
+        unit_price: Optional[float] = None,
+        currency: Optional[str] = None,
+        energy_unit: Optional[str] = None,
+        kwh_per_m3: Optional[float] = None,
+        calibration_factor: Optional[float] = None,
+        boiler_efficiency: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Update tariff pricing, gas conversion, or boiler efficiency settings."""
+        cur = self.get_energy_settings()
+        if unit_price is not None:
+            cur["unit_price"] = round(max(0.0, min(1000.0, float(unit_price))), 3)
+        if currency is not None and str(currency).strip():
+            cur["currency"] = str(currency).strip().upper()[:8]
+        if energy_unit is not None:
+            eu = str(energy_unit).strip()
+            if eu.lower() in ("kwh", "m3"):
+                cur["energy_unit"] = "m3" if eu.lower() == "m3" else "kWh"
+        if kwh_per_m3 is not None:
+            cur["kwh_per_m3"] = round(max(5.0, min(20.0, float(kwh_per_m3))), 2)
+        if calibration_factor is not None:
+            cur["calibration_factor"] = round(max(0.25, min(4.0, float(calibration_factor))), 3)
+        if boiler_efficiency is not None:
+            cur["boiler_efficiency"] = round(max(0.50, min(1.15, float(boiler_efficiency))), 2)
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO energy_settings (
+                    id, unit_price, currency, energy_unit, kwh_per_m3,
+                    calibration_factor, boiler_efficiency, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                    unit_price = excluded.unit_price,
+                    currency = excluded.currency,
+                    energy_unit = excluded.energy_unit,
+                    kwh_per_m3 = excluded.kwh_per_m3,
+                    calibration_factor = excluded.calibration_factor,
+                    boiler_efficiency = excluded.boiler_efficiency,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    cur["unit_price"],
+                    cur["currency"],
+                    cur["energy_unit"],
+                    cur["kwh_per_m3"],
+                    cur["calibration_factor"],
+                    cur["boiler_efficiency"],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self._energy_report_cache = None
+        return self.get_energy_settings()
+
+    def set_zone_radiator_watts(self, zone_id: int, watts: int) -> Dict[str, Any]:
+        """Set nominal radiator power (Watts at dT50) for a zone."""
+        w = max(100, min(15000, int(watts)))
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "UPDATE zones SET radiator_watts = ?, updated_at = CURRENT_TIMESTAMP WHERE zone_id = ?",
+                (w, zone_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        if self.api and getattr(self.api, "state_manager", None):
+            zinfo = self.api.state_manager.zone_cache.get(zone_id)
+            if isinstance(zinfo, dict):
+                zinfo["radiator_watts"] = w
+        self._energy_report_cache = None
+        return {"zone_id": zone_id, "radiator_watts": w}
+
+    def add_meter_reading(self, meter_value: float) -> Dict[str, Any]:
+        """
+        Record a real utility meter reading (kWh or m3) and auto-calibrate
+        calibration_factor once >= 2 readings exist with elapsed estimated energy.
+        """
+        val = float(meter_value)
+        if val < 0:
+            raise ValueError("meter_value must be non-negative")
+        report = self.get_energy_report(cache_seconds=0.0)
+        settings = self.get_energy_settings()
+        est_cum = float(report.get("cumulative_raw_kwh", 0.0))
+
+        conn = self._get_connection()
+        applied_factor = None
+        try:
+            prev_row = conn.execute(
+                "SELECT meter_value, estimated_kwh_cumulative FROM energy_meter_readings ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            if prev_row is not None:
+                delta_meter = val - float(prev_row["meter_value"])
+                delta_est = est_cum - float(prev_row["estimated_kwh_cumulative"])
+                if delta_meter > 0 and delta_est >= 0.5:
+                    real_kwh = delta_meter * float(settings["kwh_per_m3"]) if settings["energy_unit"] == "m3" else delta_meter
+                    applied_factor = round(max(0.25, min(4.0, real_kwh / delta_est)), 3)
+
+            conn.execute(
+                """
+                INSERT INTO energy_meter_readings (meter_value, energy_unit, estimated_kwh_cumulative, applied_factor)
+                VALUES (?, ?, ?, ?)
+                """,
+                (val, settings["energy_unit"], round(est_cum, 3), applied_factor),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        if applied_factor is not None:
+            self.update_energy_settings(calibration_factor=applied_factor)
+        self._energy_report_cache = None
+        return {
+            "recorded_value": val,
+            "energy_unit": settings["energy_unit"],
+            "estimated_kwh_at_reading": round(est_cum, 3),
+            "calibrated": applied_factor is not None,
+            "calibration_factor": applied_factor if applied_factor is not None else settings["calibration_factor"],
+        }
+
+    def get_energy_report(
+        self,
+        now: Optional[datetime.datetime] = None,
+        cache_seconds: float = 60.0,
+    ) -> Dict[str, Any]:
+        """Compute live active heat demand (W) plus today/24h/7d kWh, m3, and cost estimates."""
+        now_ts = time.time()
+        if (
+            now is None
+            and cache_seconds > 0
+            and self._energy_report_cache is not None
+            and (now_ts - self._energy_report_cache[0]) < cache_seconds
+        ):
+            return self._energy_report_cache[1]
+
+        now_dt = now or datetime.datetime.now()
+        today_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        day24_start = now_dt - datetime.timedelta(hours=24)
+        week_start = now_dt - datetime.timedelta(days=7)
+        settings = self.get_energy_settings()
+        cal = float(settings["calibration_factor"])
+        eff = max(0.5, float(settings["boiler_efficiency"]))
+        kwh_per_m3 = max(5.0, float(settings["kwh_per_m3"]))
+        unit_price = float(settings["unit_price"])
+        energy_unit = settings["energy_unit"]
+
+        sm = getattr(self.api, "state_manager", None) if self.api else None
+        zones_cache = getattr(sm, "zone_cache", {}) if sm else {}
+        dev_cache = getattr(sm, "device_info_cache", {}) if sm else {}
+
+        dev_to_zones: Dict[int, List[int]] = {}
+        zone_watts: Dict[int, int] = {}
+        active_watts_by_zone: Dict[int, int] = {}
+
+        conn = self._get_connection()
+        try:
+            db_watts: Dict[int, int] = {}
+            try:
+                for zr in conn.execute("SELECT zone_id, radiator_watts, leader_device_id FROM zones").fetchall():
+                    zid = int(zr["zone_id"])
+                    db_watts[zid] = int(zr["radiator_watts"]) if zr["radiator_watts"] is not None else 1000
+                    if not zones_cache and zr["leader_device_id"] is not None:
+                        dev_to_zones.setdefault(int(zr["leader_device_id"]), []).append(zid)
+            except sqlite3.OperationalError:
+                pass
+
+            for zid, zinfo in zones_cache.items():
+                ztype = (zinfo.get("zone_type") or "HEATING").upper()
+                if ztype not in ("HEATING", ""):
+                    continue
+                watts = int(zinfo.get("radiator_watts") or db_watts.get(zid) or 1000)
+                zone_watts[zid] = watts
+                lid = zinfo.get("leader_device_id")
+                if zinfo.get("is_circuit_driver"):
+                    vdevs = [did for did, dinfo in dev_cache.items() if dinfo.get("zone_id") == zid and not dinfo.get("is_circuit_driver")]
+                    tdev = vdevs[0] if vdevs else lid
+                else:
+                    tdev = lid
+                if tdev is not None:
+                    dev_to_zones.setdefault(tdev, []).append(zid)
+
+                # Live active Watt demand
+                cur_s = sm.get_current_state(lid) if (lid and sm and hasattr(sm, "get_current_state")) else {}
+                cur_h = cur_s.get("current_heating_cooling_state") if isinstance(cur_s, dict) else 0
+                valve_pct = 0
+                if cur_h == 1:
+                    if hasattr(sm, "estimate_valve_position"):
+                        valve_pct = sm.estimate_valve_position(
+                            cur_h,
+                            cur_s.get("current_temperature"),
+                            cur_s.get("target_temperature"),
+                            real_valve_position=cur_s.get("valve_position"),
+                        )
+                    else:
+                        valve_pct = 100
+                active_watts_by_zone[zid] = int(round(watts * (valve_pct / 100.0)))
+
+            for zid, w in db_watts.items():
+                zone_watts.setdefault(zid, w)
+                active_watts_by_zone.setdefault(zid, 0)
+
+            rows = []
+            if dev_to_zones:
+                placeholders = ",".join("?" for _ in dev_to_zones)
+                rows = conn.execute(
+                    f"""
+                    SELECT device_id, timestamp_bucket, current_heating_cooling_state, valve_position
+                    FROM device_state_history
+                    WHERE device_id IN ({placeholders})
+                    ORDER BY device_id ASC, timestamp_bucket ASC
+                    """,
+                    (*dev_to_zones.keys(),),
+                ).fetchall()
+        finally:
+            conn.close()
+
+        per_dev: Dict[int, List[Tuple[datetime.datetime, int, Optional[int]]]] = {}
+        for r in rows:
+            try:
+                dt = datetime.datetime.strptime(str(r["timestamp_bucket"])[:14], "%Y%m%d%H%M%S")
+            except (ValueError, TypeError):
+                continue
+            cur_h = int(r["current_heating_cooling_state"]) if r["current_heating_cooling_state"] is not None else 0
+            vp = int(r["valve_position"]) if r["valve_position"] is not None else None
+            per_dev.setdefault(int(r["device_id"]), []).append((dt, cur_h, vp))
+
+        zone_raw_kwh: Dict[int, Dict[str, float]] = {
+            zid: {"today": 0.0, "h24": 0.0, "week": 0.0, "cum": 0.0} for zid in zone_watts
+        }
+        max_gap = 60.0
+        for did, samples in per_dev.items():
+            if not samples:
+                continue
+            extended = samples + [(now_dt, samples[-1][1], samples[-1][2])]
+            for idx in range(len(samples)):
+                t0, st0, vp0 = extended[idx]
+                t1, _, _ = extended[idx + 1]
+                if st0 != 1 and (vp0 is None or vp0 <= 0):
+                    continue
+                duty = (max(0, min(100, vp0)) / 100.0) if vp0 is not None else 0.65
+                t1_c = min(t1, t0 + datetime.timedelta(minutes=max_gap))
+                if t1_c <= t0:
+                    continue
+                for zid in dev_to_zones.get(did, []):
+                    kw = (zone_watts.get(zid, 1000) / 1000.0) * duty / eff
+                    zone_raw_kwh[zid]["cum"] += ((t1_c - t0).total_seconds() / 3600.0) * kw
+                    if t1_c > week_start:
+                        zone_raw_kwh[zid]["week"] += ((t1_c - max(t0, week_start)).total_seconds() / 3600.0) * kw
+                    if t1_c > day24_start:
+                        zone_raw_kwh[zid]["h24"] += ((t1_c - max(t0, day24_start)).total_seconds() / 3600.0) * kw
+                    if t1_c > today_start:
+                        zone_raw_kwh[zid]["today"] += ((t1_c - max(t0, today_start)).total_seconds() / 3600.0) * kw
+
+        per_zone_out: Dict[int, Dict[str, Any]] = {}
+        tot_today_kwh = 0.0
+        tot_h24_kwh = 0.0
+        tot_week_kwh = 0.0
+        tot_cum_raw = 0.0
+        for zid, raw in zone_raw_kwh.items():
+            t_kwh = round(raw["today"] * cal, 2)
+            h_kwh = round(raw["h24"] * cal, 2)
+            w_kwh = round(raw["week"] * cal, 2)
+            tot_cum_raw += raw["cum"]
+            tot_today_kwh += t_kwh
+            tot_h24_kwh += h_kwh
+            tot_week_kwh += w_kwh
+            t_cost = round((t_kwh / kwh_per_m3 if energy_unit == "m3" else t_kwh) * unit_price, 2)
+            w_cost = round((w_kwh / kwh_per_m3 if energy_unit == "m3" else w_kwh) * unit_price, 2)
+            per_zone_out[zid] = {
+                "zone_id": zid,
+                "zone_name": (zones_cache.get(zid) or {}).get("name", f"Zone {zid}"),
+                "radiator_watts": zone_watts[zid],
+                "active_watts": active_watts_by_zone.get(zid, 0),
+                "today_kwh": t_kwh,
+                "last_24h_kwh": h_kwh,
+                "week_kwh": w_kwh,
+                "today_m3": round(t_kwh / kwh_per_m3, 3),
+                "week_m3": round(w_kwh / kwh_per_m3, 3),
+                "today_cost": t_cost,
+                "week_cost": w_cost,
+                "currency": settings["currency"],
+            }
+
+        tot_today_kwh = round(tot_today_kwh, 2)
+        tot_h24_kwh = round(tot_h24_kwh, 2)
+        tot_week_kwh = round(tot_week_kwh, 2)
+        tot_active_watts = sum(active_watts_by_zone.values())
+        tot_nominal_watts = sum(zone_watts.values())
+        result = {
+            "active_watts": tot_active_watts,
+            "total_radiator_watts": tot_nominal_watts,
+            "today_kwh": tot_today_kwh,
+            "last_24h_kwh": tot_h24_kwh,
+            "week_kwh": tot_week_kwh,
+            "today_m3": round(tot_today_kwh / kwh_per_m3, 3),
+            "week_m3": round(tot_week_kwh / kwh_per_m3, 3),
+            "today_cost": round((tot_today_kwh / kwh_per_m3 if energy_unit == "m3" else tot_today_kwh) * unit_price, 2),
+            "week_cost": round((tot_week_kwh / kwh_per_m3 if energy_unit == "m3" else tot_week_kwh) * unit_price, 2),
+            "cumulative_raw_kwh": round(tot_cum_raw, 3),
+            "settings": settings,
+            "zones": per_zone_out,
+        }
+        if now is None:
+            self._energy_report_cache = (now_ts, result)
+        return result
+
+    # -------------------------------------------------------------------------
+    # Feature 10: Ventilation / Luftskifte Tracker ("Sidst udluftet")
+    # -------------------------------------------------------------------------
+
+    def maybe_record_window_airing(
+        self, zone_id: int, duration_minutes: int, now: Optional[datetime.datetime] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Record an airing event automatically when window duration meets min_airing_minutes (default 3m)."""
+        st = self.get_zone_ventilation_status(zone_id, now=now)
+        min_m = int(st.get("min_airing_minutes", 3))
+        if int(duration_minutes) < min_m:
+            return None
+        return self.mark_zone_aired(zone_id, duration_minutes=duration_minutes, now=now)
+
+    def mark_zone_aired(
+        self, zone_id: int, duration_minutes: int = 5, now: Optional[datetime.datetime] = None
+    ) -> Dict[str, Any]:
+        """Record that a zone was freshly aired out."""
+        now_dt = now or datetime.datetime.now()
+        now_iso = now_dt.isoformat(timespec="seconds")
+        today_str = now_dt.strftime("%Y-%m-%d")
+        cur = self.get_zone_ventilation_status(zone_id, now=now_dt)
+        prev_count = cur["aired_count_today"] if cur.get("aired_count_date") == today_str else 0
+        new_count = prev_count + 1
+
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_ventilation_state (
+                    zone_id, last_aired_at, last_aired_duration_minutes,
+                    aired_count_today, aired_count_date, min_airing_minutes,
+                    remind_after_hours, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    last_aired_at = excluded.last_aired_at,
+                    last_aired_duration_minutes = excluded.last_aired_duration_minutes,
+                    aired_count_today = excluded.aired_count_today,
+                    aired_count_date = excluded.aired_count_date,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    zone_id,
+                    now_iso,
+                    max(1, int(duration_minutes)),
+                    new_count,
+                    today_str,
+                    int(cur.get("min_airing_minutes", 3)),
+                    int(cur.get("remind_after_hours", 24)),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_zone_ventilation_status(zone_id, now=now_dt)
+
+    def set_zone_ventilation_config(
+        self,
+        zone_id: int,
+        min_airing_minutes: Optional[int] = None,
+        remind_after_hours: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Update per-zone airing reminder threshold and minimum window open minutes."""
+        cur = self.get_zone_ventilation_status(zone_id)
+        min_m = max(1, min(60, int(min_airing_minutes))) if min_airing_minutes is not None else int(cur["min_airing_minutes"])
+        rem_h = max(4, min(168, int(remind_after_hours))) if remind_after_hours is not None else int(cur["remind_after_hours"])
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO zone_ventilation_state (
+                    zone_id, min_airing_minutes, remind_after_hours, updated_at
+                ) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(zone_id) DO UPDATE SET
+                    min_airing_minutes = excluded.min_airing_minutes,
+                    remind_after_hours = excluded.remind_after_hours,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (zone_id, min_m, rem_h),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_zone_ventilation_status(zone_id)
+
+    def get_zone_ventilation_status(
+        self, zone_id: int, now: Optional[datetime.datetime] = None
+    ) -> Dict[str, Any]:
+        """Return hours since last airing, daily count, and freshness status for a zone."""
+        now_dt = now or datetime.datetime.now()
+        today_str = now_dt.strftime("%Y-%m-%d")
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM zone_ventilation_state WHERE zone_id = ?", (zone_id,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        finally:
+            conn.close()
+
+        last_aired_at = row["last_aired_at"] if row else None
+        last_dur = int(row["last_aired_duration_minutes"] or 0) if row else 0
+        aired_date = row["aired_count_date"] if row else None
+        aired_today = int(row["aired_count_today"] or 0) if (row and aired_date == today_str) else 0
+        min_m = int(row["min_airing_minutes"] or 3) if row else 3
+        rem_h = int(row["remind_after_hours"] or 24) if row else 24
+
+        hours_since = None
+        status = "unknown"
+        if last_aired_at:
+            try:
+                last_dt = datetime.datetime.fromisoformat(str(last_aired_at).replace(" ", "T")[:19])
+                hours_since = round(max(0.0, (now_dt - last_dt).total_seconds() / 3600.0), 1)
+                if hours_since >= rem_h:
+                    status = "overdue"
+                elif hours_since >= rem_h * 0.75:
+                    status = "due_soon"
+                else:
+                    status = "fresh"
+            except ValueError:
+                pass
+
+        return {
+            "zone_id": zone_id,
+            "last_aired_at": last_aired_at,
+            "last_aired_duration_minutes": last_dur,
+            "hours_since_aired": hours_since,
+            "aired_count_today": aired_today,
+            "aired_count_date": aired_date,
+            "min_airing_minutes": min_m,
+            "remind_after_hours": rem_h,
+            "ventilation_needed": status == "overdue",
+            "status": status,
+        }
+
+    def get_all_ventilation_status(self, now: Optional[datetime.datetime] = None) -> Dict[int, Dict[str, Any]]:
+        """Return ventilation tracker summary for all zones."""
+        res: Dict[int, Dict[str, Any]] = {}
+        zmap: Dict[int, str] = {}
+        if self.api and getattr(self.api, "state_manager", None) and getattr(self.api.state_manager, "zone_cache", None):
+            for zid, zinfo in self.api.state_manager.zone_cache.items():
+                zmap[zid] = zinfo.get("name", f"Zone {zid}")
+        else:
+            conn = self._get_connection()
+            try:
+                for r in conn.execute("SELECT zone_id, name FROM zones").fetchall():
+                    zmap[int(r["zone_id"])] = r["name"]
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+
+        for zid in sorted(zmap.keys()):
+            st = self.get_zone_ventilation_status(zid, now=now)
+            st["zone_name"] = zmap[zid]
+            res[zid] = st
+        return res

@@ -1034,16 +1034,42 @@ class LocalScheduler:
             except Exception as e:
                 logger.debug(f"[LocalScheduler] Optimal stop check skipped: {e}")
 
+        target_temp_eff = float(active_block["target_temperature"])
+        op_boost_applied = 0.0
+        if (
+            skills
+            and hasattr(skills, "get_zone_hygrothermal_status")
+            and target_temp_eff >= 19.0
+        ):
+            try:
+                hygro = skills.get_zone_hygrothermal_status(zone_id)
+                if isinstance(hygro, dict) and hygro.get("operative_effective"):
+                    zone_info = self.api.state_manager.zone_cache.get(zone_id, {}) if (self.api and hasattr(self.api, "state_manager") and self.api.state_manager) else {}
+                    leader_id = zone_info.get("leader_device_id")
+                    cur_s = self.api.state_manager.get_current_state(leader_id) if (leader_id and self.api and self.api.state_manager) else {}
+                    if isinstance(cur_s, dict) and cur_s.get("current_temperature") is not None:
+                        hygro = skills.update_zone_hygrothermal(
+                            zone_id,
+                            cur_s.get("current_temperature"),
+                            cur_s.get("humidity"),
+                        )
+                    boost_v = hygro.get("operative_boost_c", 0.0) if isinstance(hygro, dict) else 0.0
+                    if isinstance(boost_v, (int, float)) and not isinstance(boost_v, bool) and boost_v > 0:
+                        op_boost_applied = float(boost_v)
+                        target_temp_eff = round(min(30.0, target_temp_eff + op_boost_applied), 1)
+            except Exception:
+                pass
+
         block_key = (
             active_sched_type,
             active_block["day_of_week"],
             active_block["start_time"],
-            active_block["target_temperature"]
+            target_temp_eff
         )
 
         last_key = self.last_applied_block.get(zone_id)
         if force or last_key != block_key:
-            target_temp = active_block["target_temperature"]
+            target_temp = target_temp_eff
             logger.info(
                 f"[LocalScheduler] Applying schedule for zone {zone_id}: {target_temp}°C "
                 f"(block: start={active_block['start_time']}, day={active_block['day_of_week']})"

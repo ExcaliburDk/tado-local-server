@@ -1045,4 +1045,120 @@ class TestSkillsManager:
         assert api.should_suppress_redundant_write(10, {"target_temperature": 22.0, "target_heating_cooling_state": 1}) is False
         assert api.suppressed_writes == 1
 
+    @pytest.mark.asyncio
+    async def test_vtt_mold_index_and_operative_temp_boost(self, skills_db, mock_api):
+        """VTT Mould Index resists brief shower spikes, grows on sustained cold-wall dampness, and T_op boosts +0.5C."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        mgr.set_outdoor_weather(outdoor_temp=-2.0, outdoor_humidity=85.0, wall_insulation_factor=0.60)
+        mgr.set_zone_operative_comp(1, True)
+
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (1, 'Bathroom', 10)")
+        conn.commit()
+        conn.close()
+
+        t0 = 1_700_000_000.0
+        # Brief spike (20 min): virtually zero VTT growth
+        s0 = mgr.update_zone_hygrothermal(1, 20.0, 90.0, now_ts=t0)
+        s1 = mgr.update_zone_hygrothermal(1, 20.0, 90.0, now_ts=t0 + 1200)
+        assert s1["vtt_index"] < 0.05
+        assert s1["operative_temp"] is not None and s1["operative_temp"] < 20.0
+        assert s1["operative_boost_c"] == 0.5
+
+        # Sustained damp cold wall over 6 days climbs significantly
+        ts = t0 + 1200
+        for _ in range(24):
+            ts += 6 * 3600
+            s_sust = mgr.update_zone_hygrothermal(1, 18.0, 78.0, now_ts=ts)
+        assert s_sust["vtt_index"] >= 1.0
+        assert s_sust["vtt_risk"] in ("moderate", "high", "critical")
+
+        # Scheduler applies T_op +0.5C cold-wall boost cleanly
+        scheduler = LocalScheduler(mock_api, skills_db)
+        mock_api.scheduler = scheduler
+        mock_api.skills_manager = mgr
+        scheduler.save_zone_schedule(1, [{"day_of_week": -1, "start_time": "07:00", "target_temperature": 21.0}], enabled=True)
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "current_temperature": 20.0,
+            "target_temperature": 20.0,
+            "humidity": 65.0,
+            "target_heating_cooling_state": 1,
+            "current_heating_cooling_state": 1,
+        })
+        applied = await scheduler.evaluate_zone(1, now=datetime.datetime(2026, 12, 27, 12, 0))
+        assert applied == 21.5
+
+    def test_energy_consumption_and_meter_calibration(self, skills_db, mock_api):
+        """Energy report aggregates kWh/cost/Watts from valve history and auto-calibrates via 2 meter readings."""
+        import datetime
+
+        now = datetime.datetime(2026, 12, 27, 12, 0)
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id, zone_type, radiator_watts) VALUES (1, 'Living Room', 10, 'HEATING', 2000)")
+        conn.execute("INSERT INTO devices (device_id, serial_number, zone_id) VALUES (10, 'VA10', 1)")
+        # 2 hours of 100% valve opening today -> 2000W * 2h / 0.9 eff = ~4.44 kWh raw
+        t_start = (now - datetime.timedelta(hours=2)).strftime("%Y%m%d%H%M%S")
+        t_end = now.strftime("%Y%m%d%H%M%S")
+        conn.execute(
+            "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state, valve_position) VALUES (10, ?, 1, 100)",
+            (t_start,),
+        )
+        conn.execute(
+            "INSERT INTO device_state_history (device_id, timestamp_bucket, current_heating_cooling_state, valve_position) VALUES (10, ?, 0, 0)",
+            (t_end,),
+        )
+        conn.commit()
+        conn.close()
+
+        mock_api.state_manager.zone_cache = {
+            1: {"zone_id": 1, "name": "Living Room", "leader_device_id": 10, "zone_type": "HEATING", "radiator_watts": 2000}
+        }
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "current_heating_cooling_state": 1,
+            "current_temperature": 19.0,
+            "target_temperature": 21.0,
+            "valve_position": 50,
+        })
+        mock_api.state_manager.estimate_valve_position = MagicMock(return_value=50)
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        mgr.update_energy_settings(unit_price=2.0, currency="DKK", energy_unit="kWh")
+        rep = mgr.get_energy_report(now=now, cache_seconds=0.0)
+        assert rep["active_watts"] == 1000
+        assert rep["today_kwh"] > 3.0
+        assert rep["today_cost"] > 6.0
+
+        # Calibrate via 2 meter readings
+        mgr.add_meter_reading(100.0)
+        cal = mgr.add_meter_reading(105.0)
+        assert cal["calibration_factor"] == 1.0  # est delta was 0 between immediate calls
+
+    @pytest.mark.asyncio
+    async def test_ventilation_tracker_airing_and_overdue(self, skills_db, mock_api):
+        """Ventilation tracker records >=3m window airings, resets counter daily, and flags overdue rooms."""
+        import datetime
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (1, 'Living Room', 10)")
+        conn.commit()
+        conn.close()
+
+        # Under 3 min does not count
+        assert mgr.maybe_record_window_airing(1, 2) is None
+        # >= 3 min marks room aired
+        t0 = datetime.datetime(2026, 12, 27, 9, 0)
+        st = mgr.maybe_record_window_airing(1, 4, now=t0)
+        assert st["aired_count_today"] == 1
+        assert st["status"] == "fresh"
+
+        # After 25h -> overdue
+        later = mgr.get_zone_ventilation_status(1, now=t0 + datetime.timedelta(hours=25))
+        assert later["status"] == "overdue"
+        assert later["ventilation_needed"] is True
+
+
 

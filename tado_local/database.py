@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS zones (
     presence_updated_at TIMESTAMP,
     guest_exempt BOOLEAN NOT NULL DEFAULT 0,
     unoccupied_temp REAL,
+    radiator_watts INTEGER NOT NULL DEFAULT 1000,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (tado_home_id) REFERENCES tado_homes(tado_home_id) ON DELETE CASCADE,
@@ -307,6 +308,50 @@ CREATE TABLE IF NOT EXISTS insight_history (
     summary TEXT
 );
 
+CREATE TABLE IF NOT EXISTS zone_hygrothermal_state (
+    zone_id INTEGER PRIMARY KEY,
+    vtt_index REAL NOT NULL DEFAULT 0.0,
+    vtt_dry_hours REAL NOT NULL DEFAULT 0.0,
+    last_rh_surf REAL,
+    last_wall_temp REAL,
+    last_updated_ts REAL,
+    operative_comp_enabled BOOLEAN NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS energy_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    unit_price REAL NOT NULL DEFAULT 1.5,
+    currency TEXT NOT NULL DEFAULT 'DKK',
+    energy_unit TEXT NOT NULL DEFAULT 'kWh',
+    kwh_per_m3 REAL NOT NULL DEFAULT 10.5,
+    calibration_factor REAL NOT NULL DEFAULT 1.0,
+    boiler_efficiency REAL NOT NULL DEFAULT 0.90,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS energy_meter_readings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reading_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    meter_value REAL NOT NULL,
+    energy_unit TEXT NOT NULL DEFAULT 'kWh',
+    estimated_kwh_cumulative REAL NOT NULL DEFAULT 0.0,
+    applied_factor REAL
+);
+
+CREATE TABLE IF NOT EXISTS zone_ventilation_state (
+    zone_id INTEGER PRIMARY KEY,
+    last_aired_at TIMESTAMP,
+    last_aired_duration_minutes INTEGER NOT NULL DEFAULT 0,
+    aired_count_today INTEGER NOT NULL DEFAULT 0,
+    aired_count_date TEXT,
+    min_airing_minutes INTEGER NOT NULL DEFAULT 3,
+    remind_after_hours INTEGER NOT NULL DEFAULT 24,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS zone_temperature_limits (
     zone_id INTEGER PRIMARY KEY,
     min_temp REAL,
@@ -330,7 +375,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 11
+    SUPPORTED_SCHEMA_VERSION = 12
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -577,6 +622,28 @@ def ensure_schema_and_migrate(db_path: str):
             _apply_script_tolerant(conn, SKILLS_SCHEMA)
             conn.execute("PRAGMA user_version = 11")
             current_version = 11
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 12: Tier 2 (VTT Mould/Operative Temp, Energy Estimation, Ventilation Tracker)
+    if current_version < 12:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in (
+                "ALTER TABLE zones ADD COLUMN radiator_watts INTEGER NOT NULL DEFAULT 1000",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            _apply_script_tolerant(conn, SKILLS_SCHEMA)
+            conn.execute("PRAGMA user_version = 12")
+            current_version = 12
             conn.commit()
         except Exception:
             try:

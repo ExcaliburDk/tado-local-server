@@ -2919,3 +2919,26 @@ class TestTier1Routes:
         assert "tado_local_health_score" in met_res.text
         assert "tado_local_zone_current_temperature_celsius" in met_res.text
 
+        # Tier 2 (7, 9, 10): Hygrothermal, Energy, and Ventilation endpoints
+        hyg_res = client.post("/zones/1/hygrothermal", json={"operative_comp_enabled": True})
+        assert hyg_res.status_code == 200
+        assert hyg_res.json()["operative_comp_enabled"] is True
+
+        en_cfg = client.post("/api/energy/config", json={"unit_price": 2.25, "currency": "DKK"})
+        assert en_cfg.status_code == 200
+        assert en_cfg.json()["unit_price"] == 2.25
+        en_w = client.post("/zones/1/energy", json={"radiator_watts": 1500})
+        assert en_w.status_code == 200
+        assert en_w.json()["radiator_watts"] == 1500
+        assert client.get("/api/energy").status_code == 200
+
+        v_air = client.post("/zones/1/ventilation/aired", json={"duration_minutes": 6})
+        assert v_air.status_code == 200
+        assert v_air.json()["status"] == "fresh"
+        assert client.get("/api/ventilation").status_code == 200
+
+        met2 = client.get("/metrics")
+        assert "tado_local_active_heat_demand_watts" in met2.text
+        assert "tado_local_vtt_mold_index" in met2.text
+
+
