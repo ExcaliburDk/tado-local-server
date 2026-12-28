@@ -997,7 +997,7 @@
                 <a href="/docs">API Docs</a>
             </div>
             <div>
-                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.5.0</span>
+                Powered by <a href="https://github.com/ampscm/TadoLocal" target="_blank" rel="noopener">Tado Local</a> <span id="version-number">2.5.2</span>
             </div>
         </footer>
     </div>
@@ -1418,7 +1418,7 @@
                     return jsonResp({ ok: true });
                 }
                 if (p === '/api/backup') {
-                    return jsonResp({ backup_version: 1, exported_at: new Date().toISOString(), server_version: '2.5.0', zones: mockState.zones, schedules: [], schedule_profiles: mockState.profiles, skills: mockState.skills });
+                    return jsonResp({ backup_version: 1, exported_at: new Date().toISOString(), server_version: '2.5.2', zones: mockState.zones, schedules: [], schedule_profiles: mockState.profiles, skills: mockState.skills });
                 }
                 if (p === '/api/energy' || p === '/api/energy/config') {
                     return jsonResp({
@@ -2287,7 +2287,7 @@
         // Menu Sheet (Tools, Skills, Cloud, Refresh)
         // =========================================================
         function openMenuSheet() {
-            const verStr = (statusData && statusData.version) ? statusData.version : '2.5.0';
+            const verStr = (statusData && statusData.version) ? statusData.version : '2.5.2';
             openSheet('menu', `Tado Local v${verStr}`, 'Menu & System Controls', () => openMenuSheet());
             const body = document.getElementById('sheet-body');
             const hs = latestInsights && typeof latestInsights.health_score === 'number' ? latestInsights.health_score : (statusData && typeof statusData.health_score === 'number' ? statusData.health_score : 100);
@@ -3253,7 +3253,7 @@
                             <div class="sheet-row">
                                 <div>
                                     <div>External Room Temp Calibration</div>
-                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Compensate TRV from an external room thermometer${(zone.external_sensors && zone.external_sensors.local_temp_offset !== null && zone.external_sensors.local_temp_offset !== undefined) ? ` (offset: ${zone.external_sensors.local_temp_offset > 0 ? '+' : ''}${zone.external_sensors.local_temp_offset}°C)` : ''}${(zone.external_sensors && zone.external_sensors.valve_target_c) ? ` · Valve Target: ${zone.external_sensors.valve_target_c}°C` : ''}.</div>
+                                    <div style="font-size:11px; color:var(--m3-on-surface-variant);">Compensate TRV from an external room thermometer${(zone.external_sensors && zone.external_sensors.last_external_temp !== null && zone.external_sensors.last_external_temp !== undefined) ? ` (Ext: ${zone.external_sensors.last_external_temp}°C)` : ''}${(zone.external_sensors && zone.external_sensors.local_temp_offset !== null && zone.external_sensors.local_temp_offset !== undefined) ? ` (offset: ${zone.external_sensors.local_temp_offset > 0 ? '+' : ''}${zone.external_sensors.local_temp_offset}°C)` : ''}${(zone.external_sensors && zone.external_sensors.valve_target_c) ? ` · Valve Target: ${zone.external_sensors.valve_target_c}°C` : ''}.</div>
                                 </div>
                                 <label class="m3-switch">
                                     <input type="checkbox" id="ext-temp-en" ${(zone.external_sensors && zone.external_sensors.ext_temp_enabled) ? 'checked' : ''} onchange="saveRoomExternalConfig(${zone.zone_id})">
@@ -3271,7 +3271,7 @@
                                 <span>Offset threshold &amp; Cloud write</span>
                                 <div style="display:flex; gap:8px; align-items:center;">
                                     <select id="ext-temp-thr" class="m3-select m3-input-sm" onchange="saveRoomExternalConfig(${zone.zone_id})">
-                                        ${[0.3,0.5,1.0].map(t => `<option value="${t}" ${Math.abs(((zone.external_sensors && zone.external_sensors.temp_threshold_c) || 0.5)-t)<0.05?'selected':''}>${t}°C</option>`).join('')}
+                                        ${[0.3,0.4,0.5,1.0].map(t => `<option value="${t}" ${Math.abs(((zone.external_sensors && zone.external_sensors.temp_threshold_c) || 0.5)-t)<0.05?'selected':''}>${t}°C</option>`).join('')}
                                     </select>
                                     <label><input type="checkbox" id="ext-temp-cloud" ${(zone.external_sensors && zone.external_sensors.apply_offset_to_cloud) ? 'checked' : ''} onchange="saveRoomExternalConfig(${zone.zone_id})"> Write TRV</label>
                                 </div>

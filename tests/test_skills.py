@@ -1165,5 +1165,57 @@ class TestSkillsManager:
         assert later["status"] == "overdue"
         assert later["ventilation_needed"] is True
 
+    @pytest.mark.asyncio
+    async def test_v252_full_thermal_reset_and_local_scheduler_ext_compensation(self, skills_db, mock_api):
+        """v2.5.2 resets both heating+cooling stats and preserves local valve_target compensation in LocalScheduler."""
+        import datetime
+        from tado_local.scheduler import LocalScheduler
+
+        conn = sqlite3.connect(skills_db)
+        conn.execute("INSERT INTO zones (zone_id, name, leader_device_id) VALUES (7, 'Bathroom', 9)")
+        conn.execute(
+            "INSERT INTO zone_thermal_profiles (zone_id, heating_rate_c_per_hour, sample_count, cooling_rate_c_per_hour, cooling_sample_count) VALUES (7, 2.2, 5, 0.42, 71)"
+        )
+        conn.commit()
+        conn.close()
+
+        mock_api.state_manager.zone_cache[7] = {"zone_id": 7, "name": "Bathroom", "leader_device_id": 9}
+        mock_api.state_manager.get_current_state = MagicMock(return_value={
+            "current_temperature": 20.8,
+            "target_temperature": 21.0,
+            "humidity": 63.0,
+        })
+
+        mgr = SkillsManager(skills_db, api=mock_api)
+        reset_prof = mgr.reset_zone_thermal_profile(7)
+        assert reset_prof["sample_count"] == 0
+        assert reset_prof["cooling_sample_count"] == 0
+        assert reset_prof["cooling_rate_c_per_hour"] == 0.5
+
+        scheduler = LocalScheduler(mock_api, skills_db)
+        mock_api.scheduler = scheduler
+        mock_api.skills_manager = mgr
+        scheduler.save_zone_schedule(
+            7,
+            [{"day_of_week": -1, "start_time": "07:00", "target_temperature": 21.0}],
+            enabled=True,
+        )
+        mgr.set_zone_external_config(
+            7,
+            ext_temp_enabled=True,
+            ext_temp_sensor="sensor.sensor_h_and_t_bathroom_temperature",
+            temp_threshold_c=0.4,
+            temp_cooldown_m=0,
+            apply_offset_to_cloud=False,
+            valve_control_mode="valve_target",
+        )
+        await mgr.handle_external_temperature_reading(7, external_temp=19.6)
+        cfg = mgr.get_zone_external_config(7)
+        assert cfg["last_external_temp"] == 19.6
+
+        applied = await scheduler.evaluate_zone(7, force=True, now=datetime.datetime(2026, 12, 28, 18, 0))
+        assert applied == 22.0  # TRV 20.8 + (21.0 - 19.6 = 1.4) = 22.2 -> 22.0°C locally
+
+
 
 

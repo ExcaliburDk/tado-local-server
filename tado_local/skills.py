@@ -1193,7 +1193,7 @@ class SkillsManager:
         return self.get_zone_thermal_profile(zone_id)
 
     def reset_zone_thermal_profile(self, zone_id: int) -> Dict[str, Any]:
-        """Reset learned thermal statistics for a zone back to defaults."""
+        """Reset learned heating & cooling thermal statistics for a zone back to defaults."""
         self.thermal_sessions.pop(zone_id, None)
         current = self.get_zone_thermal_profile(zone_id)
 
@@ -1203,13 +1203,16 @@ class SkillsManager:
                 """
                 INSERT INTO zone_thermal_profiles (
                     zone_id, heating_rate_c_per_hour, sample_count,
-                    last_learned_rate, max_preheat_minutes, adaptive_enabled, updated_at
+                    last_learned_rate, cooling_rate_c_per_hour, cooling_sample_count,
+                    max_preheat_minutes, adaptive_enabled, updated_at
                 )
-                VALUES (?, 1.5, 0, NULL, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, 1.5, 0, NULL, 0.5, 0, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(zone_id) DO UPDATE SET
                     heating_rate_c_per_hour = 1.5,
                     sample_count = 0,
                     last_learned_rate = NULL,
+                    cooling_rate_c_per_hour = 0.5,
+                    cooling_sample_count = 0,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (zone_id, current["max_preheat_minutes"], 1 if current["adaptive_enabled"] else 0),
@@ -1218,7 +1221,7 @@ class SkillsManager:
         finally:
             conn.close()
 
-        logger.info(f"[Skill:EarlyStart] Reset learned thermal profile for zone {zone_id}")
+        logger.info(f"[Skill:EarlyStart] Reset learned thermal profile (heating + cooling) for zone {zone_id}")
         return self.get_zone_thermal_profile(zone_id)
 
     def _record_learned_rate(self, zone_id: int, measured_rate: float) -> Dict[str, Any]:
@@ -3550,6 +3553,8 @@ class SkillsManager:
             "last_offset_applied_at": None,
             "valve_control_mode": "offset",
             "valve_target_c": None,
+            "last_external_temp": None,
+            "last_external_temp_at": None,
         }
 
     def get_zone_external_config(self, zone_id: int) -> Dict[str, Any]:
@@ -3578,6 +3583,8 @@ class SkillsManager:
                 "last_offset_applied_at": row["last_offset_applied_at"],
                 "valve_control_mode": (row["valve_control_mode"] or "offset") if "valve_control_mode" in keys else "offset",
                 "valve_target_c": float(row["valve_target_c"]) if ("valve_target_c" in keys and row["valve_target_c"] is not None) else None,
+                "last_external_temp": float(row["last_external_temp"]) if ("last_external_temp" in keys and row["last_external_temp"] is not None) else None,
+                "last_external_temp_at": row["last_external_temp_at"] if "last_external_temp_at" in keys else None,
             }
         finally:
             conn.close()
@@ -3762,10 +3769,30 @@ class SkillsManager:
         cfg = self.get_zone_external_config(zone_id)
         if not cfg["ext_temp_enabled"]:
             return {"handled": False, "reason": "external_temp_disabled", "zone_id": zone_id}
+
+        ts = now_ts if now_ts is not None else time.time()
+        ext_f = float(external_temp)
+        ext_iso = datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+        try:
+            conn_rec = self._get_connection()
+            try:
+                conn_rec.execute(
+                    """
+                    UPDATE zone_external_sensors
+                    SET last_external_temp = ?, last_external_temp_at = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE zone_id = ?
+                    """,
+                    (round(ext_f, 2), ext_iso, zone_id),
+                )
+                conn_rec.commit()
+            finally:
+                conn_rec.close()
+        except sqlite3.OperationalError:
+            pass
+
         if zone_id in self.window_saved_states:
             return {"handled": False, "reason": "window_open", "zone_id": zone_id}
 
-        ts = now_ts if now_ts is not None else time.time()
         cooldown_s = cfg["temp_cooldown_m"] * 60
         last_ts = self._ext_temp_cooldown.get(zone_id, 0.0)
         if cooldown_s > 0 and (ts - last_ts) < cooldown_s:
@@ -3905,7 +3932,7 @@ class SkillsManager:
                         if ok:
                             cloud_written = True
 
-        return {
+            return {
             "handled": True,
             "zone_id": zone_id,
             "external_temp": float(external_temp),
@@ -3913,6 +3940,62 @@ class SkillsManager:
             "recommended_offset": new_offset,
             "cloud_written": cloud_written,
             "sensor": sensor_name or cfg["ext_temp_sensor"],
+        }
+
+    def get_local_external_compensation(
+        self,
+        zone_id: int,
+        raw_current_temp: Optional[float],
+        desired_target: float,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Compute local room temperature & compensated TRV target when opt-in
+        external temperature is active in local 'valve_target' mode (0 Cloud calls).
+        """
+        desired_f = float(desired_target)
+        cfg = self.get_zone_external_config(zone_id)
+        if (
+            not cfg.get("ext_temp_enabled")
+            or cfg.get("valve_control_mode") != "valve_target"
+            or cfg.get("apply_offset_to_cloud")
+        ):
+            return {
+                "active": False,
+                "effective_room_temp": raw_current_temp,
+                "compensated_target": desired_f,
+            }
+
+        ts = now_ts if now_ts is not None else time.time()
+        ext_temp = cfg.get("last_external_temp")
+        ext_at = cfg.get("last_external_temp_at")
+        eff_room_temp: Optional[float] = raw_current_temp
+
+        use_fresh_ext = False
+        if ext_temp is not None and ext_at:
+            try:
+                dt_at = datetime.datetime.fromisoformat(str(ext_at))
+                if (ts - dt_at.timestamp()) <= 14400:  # 4h freshness window
+                    use_fresh_ext = True
+            except Exception:
+                pass
+
+        if use_fresh_ext and ext_temp is not None:
+            eff_room_temp = float(ext_temp)
+        elif raw_current_temp is not None and cfg.get("local_temp_offset") is not None:
+            eff_room_temp = round(float(raw_current_temp) + float(cfg["local_temp_offset"]), 2)
+
+        comp_target = round(desired_f * 2.0) / 2.0
+        if eff_room_temp is not None and raw_current_temp is not None:
+            gap = desired_f - eff_room_temp
+            if gap >= 0.3 or (gap <= -0.3 and float(raw_current_temp) < desired_f):
+                comp_target = min(30.0, max(5.0, round((float(raw_current_temp) + gap) * 2.0) / 2.0))
+
+        return {
+            "active": True,
+            "effective_room_temp": eff_room_temp,
+            "compensated_target": comp_target,
+            "offset_used": round(eff_room_temp - float(raw_current_temp), 2) if (eff_room_temp is not None and raw_current_temp is not None) else cfg.get("local_temp_offset"),
         }
 
     # -------------------------------------------------------------------------

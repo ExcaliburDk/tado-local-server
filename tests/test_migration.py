@@ -32,7 +32,7 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     conn = sqlite3.connect(db_file)
     cur = conn.execute("PRAGMA user_version")
     ver = cur.fetchone()[0]
-    assert ver == 12
+    assert ver == 13
 
     # Check uuid and cloud_valve_position columns exist and populated
     cur = conn.execute("PRAGMA table_info(zones)")
@@ -76,5 +76,10 @@ def test_migration_adds_uuid_and_sets_user_version(tmp_path):
     cloud_cols = [r[1] for r in cur.fetchall()]
     assert 'auto_throttle_enabled' in cloud_cols
     assert 'learned_reset_time_utc' in cloud_cols
+
+    cur = conn.execute("PRAGMA table_info(zone_external_sensors)")
+    ext_cols = [r[1] for r in cur.fetchall()]
+    assert 'last_external_temp' in ext_cols
+    assert 'last_external_temp_at' in ext_cols
 
     conn.close()

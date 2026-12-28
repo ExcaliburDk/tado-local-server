@@ -291,6 +291,8 @@ CREATE TABLE IF NOT EXISTS zone_external_sensors (
     last_offset_applied_at TIMESTAMP,
     valve_control_mode TEXT NOT NULL DEFAULT 'offset',
     valve_target_c REAL,
+    last_external_temp REAL,
+    last_external_temp_at TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (zone_id) REFERENCES zones(zone_id) ON DELETE CASCADE
 );
@@ -375,7 +377,7 @@ def ensure_schema_and_migrate(db_path: str):
     # Supported schema version for this codebase. If the database reports a
     # higher user_version we should refuse to start to avoid silent data loss
     # or incompatible assumptions.
-    SUPPORTED_SCHEMA_VERSION = 12
+    SUPPORTED_SCHEMA_VERSION = 13
 
     # Open connection and check current schema version before applying changes
     conn = sqlite3.connect(db_path)
@@ -644,6 +646,29 @@ def ensure_schema_and_migrate(db_path: str):
             _apply_script_tolerant(conn, SKILLS_SCHEMA)
             conn.execute("PRAGMA user_version = 12")
             current_version = 12
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    # Migration to version 13: External sensor last temperature tracking
+    if current_version < 13:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in (
+                "ALTER TABLE zone_external_sensors ADD COLUMN last_external_temp REAL",
+                "ALTER TABLE zone_external_sensors ADD COLUMN last_external_temp_at TIMESTAMP",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            _apply_script_tolerant(conn, SKILLS_SCHEMA)
+            conn.execute("PRAGMA user_version = 13")
+            current_version = 13
             conn.commit()
         except Exception:
             try:

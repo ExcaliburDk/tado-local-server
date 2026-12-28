@@ -885,6 +885,22 @@ class LocalScheduler:
 
         # Check if Skills override schedule (Holiday Mode, Away Mode + Away Schedule + Per-Room Presence, Open Window, Valve Exercise)
         skills = getattr(self.api, "skills_manager", None)
+
+        def _apply_local_ext_comp(raw_temp: Optional[float], desired_temp: float) -> Tuple[Optional[float], float]:
+            if not skills or not hasattr(skills, "get_local_external_compensation"):
+                return raw_temp, float(desired_temp)
+            try:
+                comp = skills.get_local_external_compensation(zone_id, raw_temp, float(desired_temp))
+                if isinstance(comp, dict) and comp.get("active"):
+                    eff_t = comp.get("effective_room_temp")
+                    comp_t = comp.get("compensated_target")
+                    out_t = float(comp_t) if isinstance(comp_t, (int, float)) and not isinstance(comp_t, bool) else float(desired_temp)
+                    out_room = float(eff_t) if isinstance(eff_t, (int, float)) and not isinstance(eff_t, bool) else raw_temp
+                    return out_room, out_t
+            except Exception:
+                pass
+            return raw_temp, float(desired_temp)
+
         active_sched_type = "home"
         if skills:
             if hasattr(skills, "check_and_expire_holiday"):
@@ -978,21 +994,23 @@ class LocalScheduler:
                         leader_id = zone_info.get("leader_device_id")
                         cur_state = self.api.state_manager.get_current_state(leader_id) if (leader_id and self.api and self.api.state_manager) else {}
                         current_temp = cur_state.get("current_temperature")
-                        if current_temp is not None:
+                        eff_temp_early, _ = _apply_local_ext_comp(current_temp, next_block["target_temperature"])
+                        if eff_temp_early is not None:
                             preheat_temp = skills.check_early_start(
                                 zone_id=zone_id,
-                                current_temp=current_temp,
+                                current_temp=eff_temp_early,
                                 next_block_temp=next_block["target_temperature"],
                                 minutes_until_block=minutes_until,
                             )
                             if preheat_temp is not None:
-                                early_key = (next_block["day_of_week"], next_block["start_time"], "early_start", preheat_temp)
+                                _, preheat_eff = _apply_local_ext_comp(current_temp, preheat_temp)
+                                early_key = (next_block["day_of_week"], next_block["start_time"], "early_start", preheat_eff)
                                 if force or self.last_applied_block.get(zone_id) != early_key:
-                                    logger.info(f"[LocalScheduler] Early Start: Preheating zone {zone_id} to {preheat_temp}°C")
-                                    success = await self.api.set_zone_temperature(zone_id, preheat_temp)
+                                    logger.info(f"[LocalScheduler] Early Start: Preheating zone {zone_id} to {preheat_eff}°C")
+                                    success = await self.api.set_zone_temperature(zone_id, preheat_eff)
                                     if success:
                                         self.last_applied_block[zone_id] = early_key
-                                        return preheat_temp
+                                        return preheat_eff
                                 return None
                 except Exception as e:
                     logger.debug(f"[LocalScheduler] Early start check skipped: {e}")
@@ -1015,21 +1033,23 @@ class LocalScheduler:
                     leader_id = zone_info.get("leader_device_id")
                     cur_state = self.api.state_manager.get_current_state(leader_id) if (leader_id and self.api and self.api.state_manager) else {}
                     current_temp = cur_state.get("current_temperature")
-                    if current_temp is not None:
+                    eff_temp_opt, _ = _apply_local_ext_comp(current_temp, active_block["target_temperature"])
+                    if eff_temp_opt is not None:
                         coast_temp = skills.check_optimal_stop(
                             zone_id=zone_id,
-                            current_temp=float(current_temp),
+                            current_temp=float(eff_temp_opt),
                             current_target=float(active_block["target_temperature"]),
                             next_block_temp=float(next_block["target_temperature"]),
                             minutes_until_block=minutes_until,
                         )
                         if isinstance(coast_temp, (int, float)) and not isinstance(coast_temp, bool):
-                            opt_key = (*opt_key_prefix, coast_temp)
+                            _, coast_eff = _apply_local_ext_comp(current_temp, float(coast_temp))
+                            opt_key = (*opt_key_prefix, coast_eff)
                             if force or last_key != opt_key:
-                                success = await self.api.set_zone_temperature(zone_id, coast_temp)
+                                success = await self.api.set_zone_temperature(zone_id, coast_eff)
                                 if success:
                                     self.last_applied_block[zone_id] = opt_key
-                                    return coast_temp
+                                    return coast_eff
                             return None
             except Exception as e:
                 logger.debug(f"[LocalScheduler] Optimal stop check skipped: {e}")
@@ -1057,6 +1077,17 @@ class LocalScheduler:
                     if isinstance(boost_v, (int, float)) and not isinstance(boost_v, bool) and boost_v > 0:
                         op_boost_applied = float(boost_v)
                         target_temp_eff = round(min(30.0, target_temp_eff + op_boost_applied), 1)
+            except Exception:
+                pass
+
+        # Apply 100% local Valve Target compensation if enabled for this zone
+        if skills and hasattr(skills, "get_local_external_compensation"):
+            try:
+                zone_info = self.api.state_manager.zone_cache.get(zone_id, {}) if (self.api and hasattr(self.api, "state_manager") and self.api.state_manager) else {}
+                leader_id = zone_info.get("leader_device_id")
+                cur_s = self.api.state_manager.get_current_state(leader_id) if (leader_id and self.api and self.api.state_manager) else {}
+                raw_t = cur_s.get("current_temperature") if isinstance(cur_s, dict) else None
+                _, target_temp_eff = _apply_local_ext_comp(raw_t, target_temp_eff)
             except Exception:
                 pass
 
