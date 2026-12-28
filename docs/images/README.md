@@ -1,17 +1,7 @@
-# Screenshots
+# Screenshots (v2.5.3 Material 3 Web UI)
 
-Please add the following screenshots to this directory:
-
-1. **zone-overview.png** - The main dashboard showing all zones (the screenshot with "Het Rode Huis" title and 7 zones)
-
-2. **zone-control.png** - The zone control modal showing the "Controls" tab (the screenshot with "Huiskamer" showing temperature controls and Heat/Off buttons)
-
-3. **history-chart.png** - The history chart showing temperature and humidity over time (the screenshot with the "History" tab showing the graph with blue Current Temp, orange Target Temp, green Humidity, and orange heating background)
-
-## Adding Screenshots
-
-To add these images:
-1. Save the screenshots from the conversation
-2. Rename them according to the names above
-3. Place them in this directory (`docs/images/`)
-4. The README.md will automatically reference them
+1. **zone-overview.png** — Main Material 3 ("Google Mist") dashboard showing header Energy/Health Score/API quota pills, room filter tabs, `Local Server` vs `Tado Server` status, valve opening %, and mold alerts.
+2. **zone-expanded.png** — Expanded inline room pill card showing target controls, `Boost 30m/60m`, `Local Server` badge, estimated & cloud valve opening `%`, daily heating stats, learned heating rate, and the interactive `Weekdays / Weekend` timeline schedule bar.
+3. **zone-control.png** — Room Sheet `Controls` view showing Temperature Limits & Child Lock, Adaptive Early Start & Optimal Stop, Open Window & VTT Mould Index / Operative Comfort ($T_{\text{op}}$), Air Exchange ("Sidst udluftet"), Radiator Watts & Energy, and Valve Exercise.
+4. **history-chart.png** — Room Sheet `History` tab showing 24h / 7-day heating duration cards and plotted Target Temp, Current Temp, Humidity, and Heating Active bands.
+5. **energy-estimator.png** — Global `Energy & Radiator Watts` sheet showing live total active Watt demand, today/7-day kWh & tariff costs, `kWh` / `m³` gas conversion, and utility meter reading auto-calibration.

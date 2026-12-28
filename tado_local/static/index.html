@@ -1130,8 +1130,37 @@
                     equipment: { zone_count: 7, device_count: 7, cloud_zones_count: 1 }
                 }
             };
-            mockState.zones.forEach(z => {
+            mockState.zones.forEach((z, idx) => {
                 z.air_comfort = evalAir(z.state.cur_temp_c, z.state.hum_perc);
+                z.radiator_watts = z.zone_id === 1 ? 1800 : (z.zone_id === 6 ? 800 : 1200);
+                z.energy = {
+                    zone_id: z.zone_id,
+                    radiator_watts: z.radiator_watts,
+                    active_watts: z.state.cur_heating ? Math.round(z.radiator_watts * ((z.state.estimated_valve_position || 40) / 100)) : 0,
+                    today_kwh: +(1.2 + idx * 0.45).toFixed(2),
+                    last_24h_kwh: +(1.6 + idx * 0.5).toFixed(2),
+                    week_kwh: +(9.4 + idx * 2.1).toFixed(2),
+                    today_cost: +((1.2 + idx * 0.45) * 1.5).toFixed(2),
+                    week_cost: +((9.4 + idx * 2.1) * 1.5).toFixed(2),
+                    currency: 'DKK'
+                };
+                z.hygrothermal = {
+                    zone_id: z.zone_id,
+                    vtt_index: z.zone_id === 6 ? 1.42 : 0.08,
+                    vtt_risk: z.zone_id === 6 ? 'moderate' : 'low',
+                    operative_temp: +(z.state.cur_temp_c - (z.zone_id === 6 ? 0.3 : 0.1)).toFixed(1),
+                    operative_boost_c: z.zone_id === 1 ? 0.5 : 0.0,
+                    operative_comp_enabled: z.zone_id === 1
+                };
+                z.ventilation = {
+                    zone_id: z.zone_id,
+                    hours_since_aired: z.zone_id === 6 ? 2.5 : (idx * 3.5 + 1.5),
+                    aired_count_today: z.zone_id === 6 ? 2 : 1,
+                    remind_after_hours: 24,
+                    ventilation_needed: false,
+                    status: 'fresh',
+                    last_aired_duration_minutes: 10
+                };
                 mockState.schedules[z.zone_id] = { enabled: z.local_schedule_enabled, blocks: buildDefaultBlocks() };
             });
 
@@ -1154,7 +1183,10 @@
                 if (p === '/setup/status') return jsonResp({ status: 'ready', message: 'Test Mode Active', logs: [] });
                 if (p === '/status') {
                     return jsonResp({
-                        version: '2.3.2-test',
+                        version: '2.5.3',
+                        health_score: 88,
+                        active_insights: 1,
+                        suppressed_writes: 42,
                         cloud_api: {
                             authenticated: true,
                             authentication_required: false,
@@ -1163,7 +1195,28 @@
                         }
                     });
                 }
-                if (p === '/zones') return jsonResp({ homes: [{ name: 'Test Home (Demo)' }], zones: mockState.zones, away_mode: mockState.away, holiday_mode: mockState.holiday });
+                if (p === '/zones') {
+                    return jsonResp({
+                        homes: [{ name: 'Test Home (Demo)' }],
+                        zones: mockState.zones,
+                        away_mode: mockState.away,
+                        holiday_mode: mockState.holiday,
+                        guest_mode: { enabled: !!mockState.away.guest_mode },
+                        insights: { health_score: 88, total_active: 1, summary: 'Humidity & mold risk: Bathroom' },
+                        energy_summary: {
+                            active_watts: 1450,
+                            total_radiator_watts: 8600,
+                            today_kwh: 11.4,
+                            last_24h_kwh: 13.8,
+                            week_kwh: 74.2,
+                            today_m3: 1.09,
+                            week_m3: 7.07,
+                            today_cost: 17.1,
+                            week_cost: 111.3,
+                            settings: { unit_price: 1.5, currency: 'DKK', energy_unit: 'kWh', kwh_per_m3: 10.5, calibration_factor: 1.0, boiler_efficiency: 0.90 }
+                        }
+                    });
+                }
                 if (p === '/devices') return jsonResp({ devices: mockState.devices });
 
                 let m;
