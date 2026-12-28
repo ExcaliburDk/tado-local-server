@@ -3932,7 +3932,7 @@ class SkillsManager:
                         if ok:
                             cloud_written = True
 
-            return {
+        return {
             "handled": True,
             "zone_id": zone_id,
             "external_temp": float(external_temp),
